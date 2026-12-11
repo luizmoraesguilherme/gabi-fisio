@@ -674,9 +674,91 @@ async function handle(req, res) {
       const pkgs = q.packages.all().filter((x) => clientKey(x.phone) === client.key).reverse().map(packageSummary);
       return send(res, 200, { client, bookings: withPackageInfo(rows), packages: pkgs });
     }
+    // Horários de um dia para quem agenda pelo painel/app: grade padrão, ocupados e folga
+    if (p === '/api/admin/day-slots' && m === 'GET') {
+      const day = url.searchParams.get('day') || '';
+      if (!DAY_RE.test(day)) return send(res, 422, { error: 'Data inválida.' });
+      const wd = new Date(`${day}T12:00:00Z`).getUTCDay(), hours = SCHEDULE.days[wd];
+      const times = [];
+      if (hours) for (let mm = toMin(hours[0]); mm + 60 <= toMin(hours[1]); mm += SCHEDULE.stepMinutes) times.push(`${pad(Math.floor(mm / 60))}:${pad(mm % 60)}`);
+      const taken = db.prepare(`SELECT slot, name FROM bookings WHERE slot >= ? AND slot < ? AND status IN ('pendente','confirmado') ORDER BY slot`).all(day, addDays(day, 1)).map((r) => ({ time: r.slot.slice(11), name: r.name }));
+      const block = q.blocks.all(day).find((x) => x.day === day) || null;
+      return send(res, 200, { day, times, taken, blocked: block, open: Boolean(hours) });
+    }
+
+    // Agendar pelo painel/app: já entra confirmado. Pode criar avulso, criar pacote ou encaixar sessões num pacote.
+    if (p === '/api/admin/bookings' && m === 'POST') {
+      const b = await readJson(req);
+      const slots = [...new Set((Array.isArray(b.slots) ? b.slots : [b.slot]).map((x) => clean(x, 16)).filter(Boolean))].sort();
+      if (!slots.length) return send(res, 422, { error: 'Escolha pelo menos um dia e horário.' });
+      if (slots.length > 30) return send(res, 422, { error: 'Sessões demais de uma vez.' });
+      if (!slots.every((x) => /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(x))) return send(res, 422, { error: 'Horário inválido.' });
+      let pkg = null;
+      if (b.packageId) {
+        pkg = q.getPackage.get(Number(b.packageId));
+        if (!pkg) return send(res, 404, { error: 'Pacote não encontrado.' });
+        if (['cancelado', 'recusado'].includes(pkg.status)) return send(res, 409, { error: 'Esse pacote foi encerrado.' });
+        const ativos = q.packageSessions.all(pkg.id).filter((x) => !['cancelado', 'recusado'].includes(x.status)).length;
+        if (ativos + slots.length > pkg.sessions) return send(res, 409, { error: `Esse pacote só tem mais ${Math.max(0, pkg.sessions - ativos)} sessão(ões) para agendar.` });
+      }
+      const data = pkg ? { name: pkg.name, phone: pkg.phone, service: pkg.service, address: pkg.address } : { name: clean(b.name, 80), phone: clean(b.phone, 30), service: clean(b.service, 40), address: clean(b.address, 200) };
+      const forWhom = clean(b.forWhom, 80), notes = clean(b.notes, 600);
+      const sessions = pkg ? pkg.sessions : Math.max(1, Math.min(30, Math.floor(Number(b.sessions) || 1)));
+      if (!pkg) {
+        if (data.name.length < 2) return send(res, 422, { error: 'Escreva o nome da cliente.' });
+        if (data.phone.replace(/\D/g, '').length < 10) return send(res, 422, { error: 'Informe um telefone com DDD.' });
+        if (!SERVICE_IDS.has(data.service)) return send(res, 422, { error: 'Escolha o atendimento.' });
+        if (sessions > 1 && slots.length > sessions) return send(res, 422, { error: `O pacote tem ${sessions} sessões.` });
+      }
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const busy = slots.find((x) => q.slotTaken.get(x));
+        if (busy) { db.exec('ROLLBACK'); return send(res, 409, { error: `Já tem atendimento em ${busy.slice(8, 10)}/${busy.slice(5, 7)} às ${busy.slice(11)}.` }); }
+        const now = new Date().toISOString();
+        let packageId = pkg ? pkg.id : null;
+        if (!pkg && sessions > 1) {
+          const start = slots[0].slice(0, 10), last = slots[slots.length - 1].slice(0, 10);
+          const end = addDays(start, PACKAGE_WINDOW_DAYS - 1) > last ? addDays(start, PACKAGE_WINDOW_DAYS - 1) : last;
+          const r = q.insertPackage.run(now, data.name, data.phone, data.service, sessions, start, end, data.address);
+          packageId = Number(r.lastInsertRowid);
+          const price = b.price != null && b.price !== '' ? parseMoney(b.price) : priceOf(data.service, `pacote${sessions}`);
+          db.prepare(`UPDATE packages SET status = 'ativo', price = ?, updated_at = ? WHERE id = ?`).run(Number.isNaN(price) ? null : price, now, packageId);
+        }
+        if (pkg) {
+          const last = slots[slots.length - 1].slice(0, 10);
+          if (last > pkg.end_day) db.prepare(`UPDATE packages SET end_day = ?, updated_at = ? WHERE id = ?`).run(last, now, pkg.id);
+          if (pkg.status === 'pendente') db.prepare(`UPDATE packages SET status = 'ativo', updated_at = ? WHERE id = ?`).run(now, pkg.id);
+        }
+        const ids = [];
+        for (const x of slots) {
+          const r = q.insert.run(now, data.name, data.phone, data.service, x, data.address, forWhom, notes, packageId);
+          const id = Number(r.lastInsertRowid); ids.push(id);
+          db.prepare(`UPDATE bookings SET status = 'confirmado', updated_at = ? WHERE id = ?`).run(now, id);
+          if (!packageId) {
+            const price = b.price != null && b.price !== '' ? parseMoney(b.price) : priceOf(data.service, 'avulso');
+            if (price != null && !Number.isNaN(price)) db.prepare(`UPDATE bookings SET price = ? WHERE id = ?`).run(price, id);
+          }
+        }
+        db.exec('COMMIT');
+        return send(res, 201, { ok: true, packageId, bookings: withPackageInfo(ids.map((id) => q.get.get(id))) });
+      } catch (e) { db.exec('ROLLBACK'); throw e; }
+    }
+
     const bm = p.match(/^\/api\/admin\/bookings\/(\d+)$/);
     if (bm && m === 'PATCH') {
       const b = await readJson(req);
+      // Remarcar: muda só o horário
+      if (b.slot !== undefined && b.status === undefined) {
+        const row = q.get.get(Number(bm[1]));
+        if (!row) return send(res, 404, { error: 'Pedido não encontrado.' });
+        const slot = clean(b.slot, 16);
+        if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(slot)) return send(res, 422, { error: 'Horário inválido.' });
+        if (slot !== row.slot && q.slotTaken.get(slot)) return send(res, 409, { error: 'Já existe outro atendimento nesse horário.' });
+        const now = new Date().toISOString();
+        db.prepare(`UPDATE bookings SET slot = ?, updated_at = ? WHERE id = ?`).run(slot, now, row.id);
+        if (row.package_id) { const pk = q.getPackage.get(row.package_id); if (slot.slice(0, 10) > pk.end_day) db.prepare(`UPDATE packages SET end_day = ?, updated_at = ? WHERE id = ?`).run(slot.slice(0, 10), now, pk.id); }
+        return send(res, 200, { booking: q.get.get(row.id) });
+      }
       if (!STATUSES.includes(b.status)) return send(res, 422, { error: 'Status inválido.' });
       const row = q.get.get(Number(bm[1]));
       if (!row) return send(res, 404, { error: 'Pedido não encontrado.' });
