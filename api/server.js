@@ -115,6 +115,15 @@ db.exec(`
     day TEXT PRIMARY KEY,
     reason TEXT
   );
+  CREATE TABLE IF NOT EXISTS expenses (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL,
+    day TEXT NOT NULL,
+    description TEXT NOT NULL,
+    category TEXT NOT NULL DEFAULT 'outros',
+    amount REAL NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS expenses_day ON expenses(day);
 `);
 
 // Migração: sessões podem pertencer a um pacote.
@@ -674,6 +683,49 @@ async function handle(req, res) {
       const pkgs = q.packages.all().filter((x) => clientKey(x.phone) === client.key).reverse().map(packageSummary);
       return send(res, 200, { client, bookings: withPackageInfo(rows), packages: pkgs });
     }
+    // Financeiro: avulso conta quando o atendimento é marcado como feito; pacote conta quando é marcado como pago.
+    if (p === '/api/admin/finance' && m === 'GET') {
+      const month = /^\d{4}-\d{2}$/.test(url.searchParams.get('month') || '') ? url.searchParams.get('month') : fmtDay(nowLocal()).slice(0, 7);
+      const localMonth = (iso) => iso ? fmtDay(new Date(Date.parse(iso) - 3 * 3600 * 1000)).slice(0, 7) : '';
+      const done = db.prepare(`SELECT * FROM bookings WHERE status = 'concluido' AND package_id IS NULL`).all();
+      const pkgs = q.packages.all();
+      const exps = db.prepare(`SELECT * FROM expenses`).all();
+      const months = [];
+      for (let i = 5; i >= 0; i--) { const d = new Date(`${month}-15T12:00:00Z`); d.setUTCMonth(d.getUTCMonth() - i); months.push(fmtDay(d).slice(0, 7)); }
+      const calc = (mo) => {
+        const av = done.filter((b) => b.slot.slice(0, 7) === mo);
+        const pk = pkgs.filter((x) => x.paid && localMonth(x.paid_at) === mo);
+        const avulsos = av.reduce((t, b) => t + (b.price || 0), 0), pacotes = pk.reduce((t, x) => t + (x.price || 0), 0);
+        const expenses = exps.filter((e) => e.day.slice(0, 7) === mo).reduce((t, e) => t + e.amount, 0);
+        return { month: mo, avulsos, pacotes, received: avulsos + pacotes, expenses, profit: avulsos + pacotes - expenses, avulsosCount: av.length, pacotesCount: pk.length, noPrice: av.filter((b) => b.price == null).length };
+      };
+      const cur = calc(month);
+      const byService = {};
+      for (const b of done.filter((x) => x.slot.slice(0, 7) === month)) { const k = byService[b.service] ||= { service: b.service, total: 0, count: 0 }; k.total += b.price || 0; k.count++; }
+      for (const x of pkgs.filter((x) => x.paid && localMonth(x.paid_at) === month)) { const k = byService[x.service] ||= { service: x.service, total: 0, count: 0 }; k.total += x.price || 0; k.count++; }
+      const sessionsDone = db.prepare(`SELECT COUNT(*) c FROM bookings WHERE status = 'concluido' AND slot >= ? AND slot < ?`).get(`${month}-01`, `${month}-32`).c;
+      const toReceive = pkgs.filter((x) => (x.status === 'ativo' || x.status === 'concluido') && !x.paid).reduce((t, x) => t + (x.price || 0), 0);
+      const expByCat = {};
+      for (const e of exps.filter((e) => e.day.slice(0, 7) === month)) expByCat[e.category] = (expByCat[e.category] || 0) + e.amount;
+      return send(res, 200, { ...cur, sessionsDone, toReceive, byService: Object.values(byService).sort((a, b) => b.total - a.total), expensesByCategory: expByCat, history: months.map(calc) });
+    }
+    if (p === '/api/admin/expenses' && m === 'GET') {
+      const month = url.searchParams.get('month') || '';
+      const rows = /^\d{4}-\d{2}$/.test(month) ? db.prepare(`SELECT * FROM expenses WHERE day >= ? AND day < ? ORDER BY day DESC, id DESC`).all(`${month}-01`, `${month}-32`) : db.prepare(`SELECT * FROM expenses ORDER BY day DESC, id DESC LIMIT 200`).all();
+      return send(res, 200, { expenses: rows });
+    }
+    if (p === '/api/admin/expenses' && m === 'POST') {
+      const b = await readJson(req);
+      const day = clean(b.day, 10), description = clean(b.description, 120), category = clean(b.category, 30) || 'outros', amount = parseMoney(b.amount);
+      if (!DAY_RE.test(day)) return send(res, 422, { error: 'Data inválida.' });
+      if (description.length < 2) return send(res, 422, { error: 'Descreva o gasto.' });
+      if (amount == null || Number.isNaN(amount) || amount <= 0) return send(res, 422, { error: 'Valor inválido.' });
+      const r = db.prepare(`INSERT INTO expenses (created_at, day, description, category, amount) VALUES (?,?,?,?,?)`).run(new Date().toISOString(), day, description, category, amount);
+      return send(res, 201, { expense: db.prepare(`SELECT * FROM expenses WHERE id = ?`).get(Number(r.lastInsertRowid)) });
+    }
+    const em = p.match(/^\/api\/admin\/expenses\/(\d+)$/);
+    if (em && m === 'DELETE') { db.prepare(`DELETE FROM expenses WHERE id = ?`).run(Number(em[1])); return send(res, 200, { ok: true }); }
+
     // Horários de um dia para quem agenda pelo painel/app: grade padrão, ocupados e folga
     if (p === '/api/admin/day-slots' && m === 'GET') {
       const day = url.searchParams.get('day') || '';
@@ -748,6 +800,14 @@ async function handle(req, res) {
     if (bm && m === 'PATCH') {
       const b = await readJson(req);
       // Remarcar: muda só o horário
+      if (b.price !== undefined && b.status === undefined && b.slot === undefined) {
+        const row = q.get.get(Number(bm[1]));
+        if (!row) return send(res, 404, { error: 'Pedido não encontrado.' });
+        const v = parseMoney(b.price);
+        if (Number.isNaN(v)) return send(res, 422, { error: 'Valor inválido.' });
+        db.prepare(`UPDATE bookings SET price = ?, updated_at = ? WHERE id = ?`).run(v, new Date().toISOString(), row.id);
+        return send(res, 200, { booking: q.get.get(row.id) });
+      }
       if (b.slot !== undefined && b.status === undefined) {
         const row = q.get.get(Number(bm[1]));
         if (!row) return send(res, 404, { error: 'Pedido não encontrado.' });
