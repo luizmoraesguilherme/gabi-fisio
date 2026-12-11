@@ -124,6 +124,11 @@ db.exec(`
     amount REAL NOT NULL
   );
   CREATE INDEX IF NOT EXISTS expenses_day ON expenses(day);
+  CREATE TABLE IF NOT EXISTS client_notes (
+    key TEXT PRIMARY KEY,
+    notes TEXT NOT NULL DEFAULT '',
+    updated_at TEXT
+  );
 `);
 
 // Migração: sessões podem pertencer a um pacote.
@@ -681,7 +686,8 @@ async function handle(req, res) {
       if (!client) return send(res, 404, { error: 'Cliente não encontrado.' });
       const rows = q.list.all().filter((r) => clientKey(r.phone) === client.key).reverse();
       const pkgs = q.packages.all().filter((x) => clientKey(x.phone) === client.key).reverse().map(packageSummary);
-      return send(res, 200, { client, bookings: withPackageInfo(rows), packages: pkgs });
+      const note = db.prepare(`SELECT notes FROM client_notes WHERE key = ?`).get(client.key);
+      return send(res, 200, { client, bookings: withPackageInfo(rows), packages: pkgs, notes: note ? note.notes : '' });
     }
     // Financeiro: avulso conta quando o atendimento é marcado como feito; pacote conta quando é marcado como pago.
     if (p === '/api/admin/finance' && m === 'GET') {
@@ -725,6 +731,59 @@ async function handle(req, res) {
     }
     const em = p.match(/^\/api\/admin\/expenses\/(\d+)$/);
     if (em && m === 'DELETE') { db.prepare(`DELETE FROM expenses WHERE id = ?`).run(Number(em[1])); return send(res, 200, { ok: true }); }
+
+    // Editar a cliente: muda nome, telefone e endereço em todos os atendimentos e pacotes dela
+    const cpm = p.match(/^\/api\/admin\/clients\/(\d+)$/);
+    if (cpm && m === 'PATCH') {
+      const b = await readJson(req);
+      const key = cpm[1];
+      const rows = q.list.all().filter((r) => clientKey(r.phone) === key), pk = q.packages.all().filter((x) => clientKey(x.phone) === key);
+      if (!rows.length && !pk.length) return send(res, 404, { error: 'Cliente não encontrada.' });
+      const name = b.name !== undefined ? clean(b.name, 80) : null, phone = b.phone !== undefined ? clean(b.phone, 30) : null, address = b.address !== undefined ? clean(b.address, 200) : null;
+      if (name !== null && name.length < 2) return send(res, 422, { error: 'Escreva o nome.' });
+      if (phone !== null && phone.replace(/\D/g, '').length < 10) return send(res, 422, { error: 'Informe um telefone com DDD.' });
+      const now = new Date().toISOString();
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        for (const r of rows) db.prepare(`UPDATE bookings SET name = ?, phone = ?, address = ?, updated_at = ? WHERE id = ?`).run(name ?? r.name, phone ?? r.phone, address ?? r.address, now, r.id);
+        for (const x of pk) db.prepare(`UPDATE packages SET name = ?, phone = ?, address = ?, updated_at = ? WHERE id = ?`).run(name ?? x.name, phone ?? x.phone, address ?? x.address, now, x.id);
+        if (phone && clientKey(phone) !== key) db.prepare(`UPDATE OR REPLACE client_notes SET key = ? WHERE key = ?`).run(clientKey(phone), key);
+        if (b.notes !== undefined) db.prepare(`INSERT INTO client_notes (key, notes, updated_at) VALUES (?,?,?) ON CONFLICT(key) DO UPDATE SET notes = excluded.notes, updated_at = excluded.updated_at`).run(phone ? clientKey(phone) : key, String(b.notes).slice(0, 4000), now);
+        db.exec('COMMIT');
+      } catch (e) { db.exec('ROLLBACK'); throw e; }
+      return send(res, 200, { ok: true, key: phone ? clientKey(phone) : key });
+    }
+    // Excluir a cliente: apaga atendimentos, pacotes e anotações dela
+    if (cpm && m === 'DELETE') {
+      const key = cpm[1];
+      const ids = q.list.all().filter((r) => clientKey(r.phone) === key).map((r) => r.id), pk = q.packages.all().filter((x) => clientKey(x.phone) === key).map((x) => x.id);
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        for (const id of ids) db.prepare(`DELETE FROM bookings WHERE id = ?`).run(id);
+        for (const id of pk) db.prepare(`DELETE FROM packages WHERE id = ?`).run(id);
+        db.prepare(`DELETE FROM client_notes WHERE key = ?`).run(key);
+        db.exec('COMMIT');
+      } catch (e) { db.exec('ROLLBACK'); throw e; }
+      return send(res, 200, { ok: true, bookings: ids.length, packages: pk.length });
+    }
+    // Excluir um atendimento (some do histórico; para só liberar o horário, use cancelar)
+    const bdm = p.match(/^\/api\/admin\/bookings\/(\d+)$/);
+    if (bdm && m === 'DELETE') {
+      const row = q.get.get(Number(bdm[1]));
+      if (!row) return send(res, 404, { error: 'Atendimento não encontrado.' });
+      db.prepare(`DELETE FROM bookings WHERE id = ?`).run(row.id);
+      return send(res, 200, { ok: true });
+    }
+    // Excluir um pacote com as sessões dele
+    const pdm = p.match(/^\/api\/admin\/packages\/(\d+)$/);
+    if (pdm && m === 'DELETE') {
+      const pkg = q.getPackage.get(Number(pdm[1]));
+      if (!pkg) return send(res, 404, { error: 'Pacote não encontrado.' });
+      db.exec('BEGIN IMMEDIATE');
+      try { db.prepare(`DELETE FROM bookings WHERE package_id = ?`).run(pkg.id); db.prepare(`DELETE FROM packages WHERE id = ?`).run(pkg.id); db.exec('COMMIT'); }
+      catch (e) { db.exec('ROLLBACK'); throw e; }
+      return send(res, 200, { ok: true });
+    }
 
     // Horários de um dia para quem agenda pelo painel/app: grade padrão, ocupados e folga
     if (p === '/api/admin/day-slots' && m === 'GET') {
@@ -800,6 +859,15 @@ async function handle(req, res) {
     if (bm && m === 'PATCH') {
       const b = await readJson(req);
       // Remarcar: muda só o horário
+      if (b.status === undefined && b.slot === undefined && ['service', 'address', 'forWhom', 'notes'].some((k) => b[k] !== undefined)) {
+        const row = q.get.get(Number(bm[1]));
+        if (!row) return send(res, 404, { error: 'Atendimento não encontrado.' });
+        if (b.service !== undefined && !SERVICE_IDS.has(b.service)) return send(res, 422, { error: 'Escolha o atendimento.' });
+        const v = { service: b.service ?? row.service, address: b.address !== undefined ? clean(b.address, 200) : row.address, for_whom: b.forWhom !== undefined ? clean(b.forWhom, 80) : row.for_whom, notes: b.notes !== undefined ? clean(b.notes, 600) : row.notes };
+        db.prepare(`UPDATE bookings SET service = ?, address = ?, for_whom = ?, notes = ?, updated_at = ? WHERE id = ?`).run(v.service, v.address, v.for_whom, v.notes, new Date().toISOString(), row.id);
+        if (b.price !== undefined && !row.package_id) { const pr = parseMoney(b.price); if (!Number.isNaN(pr)) db.prepare(`UPDATE bookings SET price = ? WHERE id = ?`).run(pr, row.id); }
+        return send(res, 200, { booking: q.get.get(row.id) });
+      }
       if (b.price !== undefined && b.status === undefined && b.slot === undefined) {
         const row = q.get.get(Number(bm[1]));
         if (!row) return send(res, 404, { error: 'Pedido não encontrado.' });
@@ -881,6 +949,22 @@ async function handle(req, res) {
         const v = parseMoney(b.price);
         if (Number.isNaN(v)) return send(res, 422, { error: 'Valor inválido.' });
         price = v;
+      }
+      if (b.sessions !== undefined) {
+        const n = Math.floor(Number(b.sessions));
+        const used = q.packageSessions.all(pkg.id).filter((x) => !['cancelado', 'recusado'].includes(x.status)).length;
+        if (!(n >= 1 && n <= 60)) return send(res, 422, { error: 'Número de sessões inválido.' });
+        if (n < used) return send(res, 409, { error: `Já tem ${used} sessões marcadas ou feitas nesse pacote.` });
+        db.prepare(`UPDATE packages SET sessions = ? WHERE id = ?`).run(n, pkg.id);
+      }
+      if (b.service !== undefined) {
+        if (!SERVICE_IDS.has(b.service)) return send(res, 422, { error: 'Escolha o atendimento.' });
+        db.prepare(`UPDATE packages SET service = ? WHERE id = ?`).run(b.service, pkg.id);
+        db.prepare(`UPDATE bookings SET service = ? WHERE package_id = ?`).run(b.service, pkg.id);
+      }
+      if (b.endDay !== undefined) {
+        if (!DAY_RE.test(b.endDay || '') || b.endDay < pkg.start_day) return send(res, 422, { error: 'Data final inválida.' });
+        db.prepare(`UPDATE packages SET end_day = ? WHERE id = ?`).run(b.endDay, pkg.id);
       }
       let paid = pkg.paid, paidAt = pkg.paid_at;
       if (b.paid !== undefined) { paid = b.paid ? 1 : 0; paidAt = b.paid ? now : null; }
