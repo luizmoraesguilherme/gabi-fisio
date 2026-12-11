@@ -6,7 +6,7 @@
   const WEEKDAYS = ['domingo', 'segunda', 'terça', 'quarta', 'quinta', 'sexta', 'sábado'];
   const WD3 = ['dom', 'seg', 'ter', 'qua', 'qui', 'sex', 'sáb'];
   const MONTHS = ['janeiro', 'fevereiro', 'março', 'abril', 'maio', 'junho', 'julho', 'agosto', 'setembro', 'outubro', 'novembro', 'dezembro'];
-  const STATUS_LABEL = { pendente: 'A confirmar', confirmado: 'Confirmada', recusado: 'Recusada', concluido: 'Concluída', cancelado: 'Cancelada' };
+  const STATUS_LABEL = { pendente: 'A confirmar', confirmado: 'Confirmada', recusado: 'Recusada', concluido: 'Concluída', cancelado: 'Cancelada', faltou: 'Faltou' };
   const PKG_LABEL = { pendente: 'A confirmar', ativo: 'Ativo', concluido: 'Concluído', recusado: 'Recusado', cancelado: 'Cancelado' };
   const brl = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' });
 
@@ -363,7 +363,7 @@
     const r = periodRange(f);
     try {
       const { bookings, total, counts } = await api(`/api/admin/bookings${qs({ q: f.q, status: f.status, kind: f.kind, service: f.service, package: f.package, from: r.from, to: r.to, order: r.order, limit: 500 })}`);
-      const chips = ['pendente', 'confirmado', 'concluido', 'cancelado', 'recusado'].filter((s) => counts[s]).map((s) => `<span class="tag tag-${s}">${counts[s]} ${STATUS_LABEL[s].toLowerCase()}${counts[s] > 1 && s !== 'pendente' ? 's' : ''}</span>`).join('');
+      const chips = ['pendente', 'confirmado', 'concluido', 'faltou', 'cancelado', 'recusado'].filter((s) => counts[s]).map((s) => `<span class="tag tag-${s}">${counts[s]} ${STATUS_LABEL[s].toLowerCase()}${counts[s] > 1 && s !== 'pendente' ? 's' : ''}</span>`).join('');
       $('#s-bar').innerHTML = `<b>${plural(total, 'sessão', 'sessões')}</b>${total > bookings.length ? ` <span class="muted">(mostrando as primeiras ${bookings.length})</span>` : ''} ${chips}`;
       $('#s-result').innerHTML = sessionsTable(bookings, { empty: 'Nenhuma sessão com esses filtros. Tente ampliar o período ou limpar os filtros.' });
     } catch (err) { fail(err); }

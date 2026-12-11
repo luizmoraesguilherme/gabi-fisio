@@ -41,9 +41,12 @@ const SERVICES = [
 ];
 const SERVICE_IDS = new Set(SERVICES.map((s) => s.id));
 
-const STATUSES = ['pendente', 'confirmado', 'recusado', 'concluido', 'cancelado'];
+const STATUSES = ['pendente', 'confirmado', 'recusado', 'concluido', 'cancelado', 'faltou'];
 const BLOCKING = ['pendente', 'confirmado'];
 const PACKAGE_STATUSES = ['pendente', 'ativo', 'concluido', 'recusado', 'cancelado'];
+const PAY_METHODS = ['pix', 'dinheiro', 'cartao', 'outro'];
+// Ajustes do negócio que a Gabriela muda pelo app (valores padrão quando ainda não mexeu)
+const SETTINGS_DEFAULT = { nome: 'Gabriela', crefito: '', pix: '', meta: '', falta_conta: '1', antecedencia: '24', intervalo: '30' };
 
 // ---------- Banco ----------
 fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -129,6 +132,25 @@ db.exec(`
     notes TEXT NOT NULL DEFAULT '',
     updated_at TEXT
   );
+  CREATE TABLE IF NOT EXISTS payments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL,
+    day TEXT NOT NULL,
+    amount REAL NOT NULL,
+    method TEXT NOT NULL DEFAULT 'pix',
+    booking_id INTEGER,
+    package_id INTEGER,
+    client_key TEXT,
+    name TEXT,
+    note TEXT
+  );
+  CREATE INDEX IF NOT EXISTS payments_day ON payments(day);
+  CREATE INDEX IF NOT EXISTS payments_pkg ON payments(package_id);
+  CREATE INDEX IF NOT EXISTS payments_bk ON payments(booking_id);
+  CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT
+  );
 `);
 
 // Migração: sessões podem pertencer a um pacote.
@@ -143,6 +165,17 @@ if (!db.prepare(`PRAGMA table_info(client_notes)`).all().some((c) => c.name === 
 if (!db.prepare(`PRAGMA table_info(bookings)`).all().some((c) => c.name === 'price')) {
   db.exec(`ALTER TABLE bookings ADD COLUMN price REAL`);
 }
+// Evolução da sessão (prontuário) e dor antes/depois, de 0 a 10
+for (const [col, type] of [['evolution', 'TEXT'], ['pain_before', 'INTEGER'], ['pain_after', 'INTEGER']]) {
+  if (!db.prepare(`PRAGMA table_info(bookings)`).all().some((c) => c.name === col)) db.exec(`ALTER TABLE bookings ADD COLUMN ${col} ${type}`);
+}
+
+// ---------- Ajustes ----------
+const cfg = (k) => { const r = db.prepare(`SELECT value FROM settings WHERE key = ?`).get(k); return r ? r.value : (SETTINGS_DEFAULT[k] ?? ''); };
+const cfgSet = (k, v) => db.prepare(`INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`).run(k, String(v));
+const faltaConta = () => cfg('falta_conta') !== '0';
+const intervalo = () => { const n = Number(cfg('intervalo')); return Number.isFinite(n) && n >= 0 && n <= 180 ? n : 30; };
+const settingsPublic = () => Object.fromEntries(Object.keys(SETTINGS_DEFAULT).map((k) => [k, cfg(k)]));
 
 // ---------- Loja: categorias e produtos de exemplo ----------
 const CATEGORIES = [
@@ -168,7 +201,6 @@ if (db.prepare(`SELECT COUNT(*) AS n FROM products`).get().n === 0) {
 }
 
 const q = {
-  takenSlots: db.prepare(`SELECT slot FROM bookings WHERE slot >= ? AND status IN ('pendente','confirmado')`),
   slotTaken: db.prepare(`SELECT 1 FROM bookings WHERE slot = ? AND status IN ('pendente','confirmado') LIMIT 1`),
   insert: db.prepare(`INSERT INTO bookings (created_at, name, phone, service, slot, address, for_whom, notes, package_id) VALUES (?,?,?,?,?,?,?,?,?)`),
   insertPackage: db.prepare(`INSERT INTO packages (created_at, name, phone, service, sessions, start_day, end_day, address) VALUES (?,?,?,?,?,?,?,?)`),
@@ -192,13 +224,48 @@ const pad = (n) => String(n).padStart(2, '0');
 const nowLocal = () => new Date(Date.now() - 3 * 3600 * 1000);
 const fmtDay = (d) => `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`;
 const toMin = (hhmm) => { const [h, m] = hhmm.split(':').map(Number); return h * 60 + m; };
+const durOf = (service) => (SERVICES.find((s) => s.id === service) || { minutes: 60 }).minutes;
+const slotMin = (slot) => Date.parse(`${slot}:00Z`) / 60000; // minutos desde 1970, em hora local
+const hhmm = (min) => { const d = new Date(min * 60000); return `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`; };
+// Primeiro nome (com "Dona Maria", "Seu João" e afins, leva o título junto)
+const firstName = (n) => { const w = String(n || '').trim().split(/\s+/); return /^(dona|seu|sr\.?|sra\.?|dr\.?|dra\.?)$/i.test(w[0]) && w[1] ? `${w[0]} ${w[1]}` : w[0]; };
+
+// Conflito de horário: atendimentos não podem se sobrepor e precisam respeitar o intervalo de deslocamento.
+// extra = sessões novas do mesmo pedido, que ainda não estão no banco.
+function conflictFor(slot, minutes, excludeIds = [], extra = []) {
+  const buf = intervalo();
+  const start = slotMin(slot), end = start + minutes, day = slot.slice(0, 10);
+  const rows = db.prepare(`SELECT id, slot, name, service FROM bookings WHERE slot >= ? AND slot < ? AND status IN ('pendente','confirmado')`).all(addDays(day, -1), addDays(day, 2));
+  for (const r of [...rows.filter((x) => !excludeIds.includes(x.id)), ...extra]) {
+    const s = slotMin(r.slot), e = s + durOf(r.service);
+    if (start < e + buf && s < end + buf) {
+      return { id: r.id || null, slot: r.slot, name: r.name, until: hhmm(e), exact: r.slot === slot, after: s < start, gap: Math.max(start - e, s - end), buffer: buf };
+    }
+  }
+  return null;
+}
+function conflictMsg(c) {
+  const quem = c.name ? `de ${firstName(c.name)}` : 'marcado';
+  const quando = `${c.slot.slice(8, 10)}/${c.slot.slice(5, 7)} (${c.slot.slice(11)} às ${c.until})`;
+  if (c.exact) return `Já tem atendimento ${quem} em ${c.slot.slice(8, 10)}/${c.slot.slice(5, 7)} às ${c.slot.slice(11)}.`;
+  if (c.gap < 0) return `Esse horário bate com o atendimento ${quem} em ${quando}.`;
+  if (c.gap === 0) return `Fica colado ${c.after ? 'depois do' : 'antes do'} atendimento ${quem} em ${quando}, sem tempo para o deslocamento (o combinado é ${c.buffer} min).`;
+  return `Fica apertado: sobram só ${c.gap} min ${c.after ? 'depois' : 'antes'} do atendimento ${quem} em ${quando}. O intervalo combinado é de ${c.buffer} min.`;
+}
 
 function availableSlots(until = SCHEDULE.bookUntil) {
   const now = nowLocal();
   const earliest = new Date(now.getTime() + SCHEDULE.minLeadHours * 3600 * 1000);
   const today = fmtDay(now);
   const last = until < SCHEDULE.bookUntil ? until : SCHEDULE.bookUntil;
-  const taken = new Set(q.takenSlots.all(today).map((r) => r.slot));
+  // Horários ocupados com a duração real de cada atendimento + intervalo de deslocamento
+  const busy = new Map();
+  for (const r of db.prepare(`SELECT slot, service FROM bookings WHERE slot >= ? AND status IN ('pendente','confirmado')`).all(today)) {
+    const k = r.slot.slice(0, 10), st = slotMin(r.slot);
+    if (!busy.has(k)) busy.set(k, []);
+    busy.get(k).push([st, st + durOf(r.service)]);
+  }
+  const buf = intervalo();
   const blocked = new Set(q.blocks.all(today).map((r) => r.day));
   const out = [];
   for (let i = 0; i < 800; i++) {
@@ -211,7 +278,8 @@ function availableSlots(until = SCHEDULE.bookUntil) {
     for (let m = toMin(hours[0]); m + 60 <= toMin(hours[1]); m += SCHEDULE.stepMinutes) {
       const time = `${pad(Math.floor(m / 60))}:${pad(m % 60)}`;
       const at = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), Math.floor(m / 60), m % 60));
-      if (at < earliest || taken.has(`${day}T${time}`)) continue;
+      const st = slotMin(`${day}T${time}`), en = st + 60;
+      if (at < earliest || (busy.get(day) || []).some(([s, e]) => st < e + buf && s < en + buf)) continue;
       times.push(time);
     }
     if (times.length) out.push({ day, weekday: d.getUTCDay(), times });
@@ -241,22 +309,63 @@ function validateSlots(slots, need) {
   return bad ? `O horário de ${bad.replace('T', ' às ')} não está mais livre. Escolha outro.` : '';
 }
 
+const round2 = (n) => Math.round(n * 100) / 100;
+const qp = {
+  byPkg: db.prepare(`SELECT * FROM payments WHERE package_id = ? ORDER BY day, id`),
+  byBooking: db.prepare(`SELECT * FROM payments WHERE booking_id = ? ORDER BY day, id`),
+  insert: db.prepare(`INSERT INTO payments (created_at, day, amount, method, booking_id, package_id, client_key, name, note) VALUES (?,?,?,?,?,?,?,?,?)`),
+};
+const sumOf = (rows) => round2(rows.reduce((t, x) => t + x.amount, 0));
+
+// Uso do pacote: feitas, faltas (contam como sessão se o ajuste mandar) e marcadas
+function pkgUsage(sessions) {
+  const count = (st) => sessions.filter((s) => s.status === st).length;
+  const done = count('concluido'), missed = count('faltou'), scheduled = count('confirmado') + count('pendente');
+  const used = done + (faltaConta() ? missed : 0);
+  return { done, missed, scheduled, used, occupied: used + scheduled, canceled: count('cancelado') + count('recusado') };
+}
+
+// Pago = soma dos pagamentos cobre o valor do pacote
+function syncPaid(pkgId) {
+  const pkg = q.getPackage.get(pkgId);
+  if (!pkg) return;
+  const pays = qp.byPkg.all(pkgId), total = sumOf(pays);
+  const full = pkg.price != null && pays.length > 0 && total >= pkg.price - 0.005;
+  if (full && !pkg.paid) db.prepare(`UPDATE packages SET paid = 1, paid_at = ? WHERE id = ?`).run(pays[pays.length - 1].created_at, pkgId);
+  if (!full && pkg.paid) db.prepare(`UPDATE packages SET paid = 0, paid_at = NULL WHERE id = ?`).run(pkgId);
+}
+
+// Pacote termina sozinho quando usa todas as sessões (e volta a ativo se uma sessão for desfeita)
+function syncPackage(pkgId, now = new Date().toISOString()) {
+  const pkg = q.getPackage.get(pkgId);
+  if (!pkg) return;
+  const u = pkgUsage(q.packageSessions.all(pkgId));
+  if (pkg.status === 'ativo' && u.used >= pkg.sessions) db.prepare(`UPDATE packages SET status = 'concluido', updated_at = ? WHERE id = ?`).run(now, pkgId);
+  if (pkg.status === 'concluido' && u.used < pkg.sessions) db.prepare(`UPDATE packages SET status = 'ativo', updated_at = ? WHERE id = ?`).run(now, pkgId);
+}
+
 function packageSummary(pkg) {
   const sessions = q.packageSessions.all(pkg.id);
-  const count = (st) => sessions.filter((s) => s.status === st).length;
-  const done = count('concluido');
+  const u = pkgUsage(sessions);
+  const pays = qp.byPkg.all(pkg.id), paidAmount = sumOf(pays);
   const today = fmtDay(nowLocal());
-  const totalDays = PACKAGE_WINDOW_DAYS;
+  const totalDays = Math.max(1, Math.round((Date.parse(`${pkg.end_day}T12:00:00Z`) - Date.parse(`${pkg.start_day}T12:00:00Z`)) / 86400000) + 1);
   const elapsed = Math.min(totalDays, Math.max(0, Math.round((Date.parse(`${today}T12:00:00Z`) - Date.parse(`${pkg.start_day}T12:00:00Z`)) / 86400000) + 1));
   return {
     ...pkg,
     paid: Boolean(pkg.paid),
     sessionsList: sessions.map((s) => ({ id: s.id, slot: s.slot, status: s.status })),
-    done,
-    scheduled: count('confirmado') + count('pendente'),
-    canceled: count('cancelado') + count('recusado'),
-    remaining: pkg.sessions - done,
-    progress: Math.round((done / pkg.sessions) * 100),
+    done: u.done,
+    missed: u.missed,
+    used: u.used,
+    scheduled: u.scheduled,
+    canceled: u.canceled,
+    remaining: Math.max(0, pkg.sessions - u.used),
+    unscheduled: Math.max(0, pkg.sessions - u.occupied),
+    progress: Math.min(100, Math.round((u.used / pkg.sessions) * 100)),
+    paidAmount,
+    balance: pkg.price != null ? Math.max(0, round2(pkg.price - paidAmount)) : null,
+    payments: pays.map((x) => ({ id: x.id, day: x.day, amount: x.amount, method: x.method, note: x.note })),
     daysElapsed: elapsed,
     daysLeft: Math.max(0, Math.round((Date.parse(`${pkg.end_day}T12:00:00Z`) - Date.parse(`${today}T12:00:00Z`)) / 86400000)),
     timeProgress: Math.round((elapsed / totalDays) * 100),
@@ -281,11 +390,20 @@ function withPackageInfo(rows) {
   const info = new Map();
   for (const id of new Set(rows.map((r) => r.package_id).filter(Boolean))) {
     const pkg = q.getPackage.get(id);
-    info.set(id, { id, sessions: pkg.sessions, status: pkg.status, order: q.packageSessions.all(id).map((x) => x.id) });
+    if (!pkg) continue;
+    const paidAmount = sumOf(qp.byPkg.all(id));
+    info.set(id, { id, sessions: pkg.sessions, status: pkg.status, paid: Boolean(pkg.paid), price: pkg.price, balance: pkg.price != null ? Math.max(0, round2(pkg.price - paidAmount)) : null, order: q.packageSessions.all(id).filter((x) => !['cancelado', 'recusado'].includes(x.status)).map((x) => x.id) });
   }
   return rows.map((r) => {
     const i = r.package_id ? info.get(r.package_id) : null;
-    return { ...r, pkg: i ? { id: i.id, sessions: i.sessions, status: i.status, n: i.order.indexOf(r.id) + 1 } : null };
+    const out = { ...r, pkg: i ? { id: i.id, sessions: i.sessions, status: i.status, paid: i.paid, price: i.price, balance: i.balance, n: i.order.indexOf(r.id) + 1 || null } : null };
+    if (!r.package_id) {
+      const pays = qp.byBooking.all(r.id);
+      out.paidAmount = sumOf(pays);
+      out.payments = pays.map((x) => ({ id: x.id, day: x.day, amount: x.amount, method: x.method }));
+      out.balance = r.price != null ? Math.max(0, round2(r.price - out.paidAmount)) : null;
+    }
+    return out;
   });
 }
 
@@ -312,33 +430,89 @@ function listBookings(sp) {
 
 function buildClients() {
   const now = nowLocal();
-  const nowStr = `${fmtDay(now)}T${pad(now.getUTCHours())}:${pad(now.getUTCMinutes())}`;
+  const today = fmtDay(now);
+  const nowStr = `${today}T${pad(now.getUTCHours())}:${pad(now.getUTCMinutes())}`;
   const map = new Map();
   const get = (r) => {
     const k = clientKey(r.phone);
-    if (!map.has(k)) map.set(k, { key: k, name: r.name, phone: r.phone, address: r.address, seen: '', sessions: 0, done: 0, upcoming: 0, pending: 0, canceled: 0, nextSlot: null, lastSlot: null, packagesActive: 0, packagesTotal: 0, paidTotal: 0, toReceive: 0 });
+    if (!map.has(k)) map.set(k, { key: k, name: r.name, phone: r.phone, address: r.address, seen: '', sessions: 0, done: 0, missed: 0, upcoming: 0, pending: 0, canceled: 0, nextSlot: null, lastSlot: null, packagesActive: 0, packagesTotal: 0, paidTotal: 0, toReceive: 0, birthday: null, daysSince: null });
     return map.get(k);
   };
-  for (const b of q.list.all()) {
+  const bookings = q.list.all(), packages = q.packages.all();
+  const paidBk = new Map(), paidPk = new Map();
+  for (const x of db.prepare(`SELECT booking_id, package_id, amount FROM payments`).all()) {
+    if (x.package_id) paidPk.set(x.package_id, (paidPk.get(x.package_id) || 0) + x.amount);
+    else if (x.booking_id) paidBk.set(x.booking_id, (paidBk.get(x.booking_id) || 0) + x.amount);
+  }
+  for (const b of bookings) {
     const c = get(b);
     if (b.created_at >= c.seen) { c.seen = b.created_at; c.name = b.name; c.phone = b.phone; c.address = b.address; }
+    if (!b.package_id && paidBk.has(b.id)) c.paidTotal += paidBk.get(b.id);
     if (b.status === 'cancelado' || b.status === 'recusado') { c.canceled++; continue; }
+    if (b.status === 'faltou') { c.missed++; continue; }
     c.sessions++;
-    if (b.status === 'concluido') { c.done++; if (!c.lastSlot || b.slot > c.lastSlot) c.lastSlot = b.slot; }
+    if (b.status === 'concluido') {
+      c.done++;
+      if (!c.lastSlot || b.slot > c.lastSlot) c.lastSlot = b.slot;
+      if (!b.package_id && b.price != null) c.toReceive += Math.max(0, b.price - (paidBk.get(b.id) || 0));
+    }
     if (b.status === 'pendente') c.pending++;
     if (b.status === 'pendente' || b.status === 'confirmado') {
       c.upcoming++;
       if (b.slot >= nowStr && (!c.nextSlot || b.slot < c.nextSlot)) c.nextSlot = b.slot;
     }
   }
-  for (const pk of q.packages.all()) {
+  for (const pk of packages) {
     const c = get(pk);
     c.packagesTotal++;
     if (pk.status === 'ativo') c.packagesActive++;
-    if (pk.status === 'ativo' || pk.status === 'concluido') { if (pk.paid) c.paidTotal += pk.price || 0; else c.toReceive += pk.price || 0; }
+    c.paidTotal += paidPk.get(pk.id) || 0;
+    if ((pk.status === 'ativo' || pk.status === 'concluido') && pk.price != null) c.toReceive += Math.max(0, pk.price - (paidPk.get(pk.id) || 0));
+  }
+  for (const n of db.prepare(`SELECT key, anamnese FROM client_notes WHERE anamnese IS NOT NULL`).all()) {
+    const c = map.get(n.key);
+    if (!c) continue;
+    try { const a = JSON.parse(n.anamnese); if (DAY_RE.test(a.nascimento || '')) c.birthday = a.nascimento; } catch {}
+  }
+  for (const c of map.values()) {
+    c.paidTotal = round2(c.paidTotal); c.toReceive = round2(c.toReceive);
+    if (c.lastSlot) c.daysSince = Math.round((Date.parse(`${today}T12:00:00Z`) - Date.parse(`${c.lastSlot.slice(0, 10)}T12:00:00Z`)) / 86400000);
   }
   return [...map.values()];
 }
+
+// ---------- Migração: pagamentos antigos (pacote pago / avulso feito) viram lançamentos ----------
+if (!db.prepare(`SELECT 1 FROM settings WHERE key = '_migr_payments'`).get()) {
+  const localDay = (iso) => fmtDay(new Date(Date.parse(iso) - 3 * 3600 * 1000));
+  const now = new Date().toISOString();
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    for (const x of db.prepare(`SELECT * FROM packages WHERE paid = 1 AND price > 0`).all()) {
+      qp.insert.run(x.paid_at || now, x.paid_at ? localDay(x.paid_at) : x.start_day, x.price, 'outro', null, x.id, clientKey(x.phone), x.name, 'Registrado antes dos pagamentos parciais');
+    }
+    for (const b of db.prepare(`SELECT * FROM bookings WHERE status = 'concluido' AND package_id IS NULL AND price > 0`).all()) {
+      qp.insert.run(now, b.slot.slice(0, 10), b.price, 'outro', b.id, null, clientKey(b.phone), b.name, 'Registrado antes dos pagamentos parciais');
+    }
+    db.prepare(`INSERT INTO settings (key, value) VALUES ('_migr_payments', ?)`).run(now);
+    db.exec('COMMIT');
+  } catch (e) { db.exec('ROLLBACK'); throw e; }
+}
+
+// ---------- Backup diário do banco (fica no volume de dados, guarda 14 dias) ----------
+const BACKUP_DIR = path.join(DATA_DIR, 'backups');
+function backupDaily() {
+  try {
+    fs.mkdirSync(BACKUP_DIR, { recursive: true });
+    const file = path.join(BACKUP_DIR, `gabi-${fmtDay(nowLocal())}.db`);
+    if (fs.existsSync(file)) return;
+    db.exec(`VACUUM INTO '${file.replace(/'/g, "''")}'`);
+    const old = fs.readdirSync(BACKUP_DIR).filter((f) => /^gabi-\d{4}-\d{2}-\d{2}\.db$/.test(f)).sort().slice(0, -14);
+    for (const f of old) fs.rmSync(path.join(BACKUP_DIR, f), { force: true });
+    console.log(`[backup] ${path.basename(file)}`);
+  } catch (e) { console.error('[backup] falhou:', e.message); }
+}
+setTimeout(backupDaily, 5000).unref();
+setInterval(backupDaily, 3600 * 1000).unref();
 
 // ---------- Sessão (cookie assinado com HMAC) ----------
 const sign = (v) => crypto.createHmac('sha256', SESSION_SECRET).update(v).digest('base64url');
@@ -440,6 +614,7 @@ const parseMoney = (v) => {
   if (v === null || v === undefined || String(v).trim() === '') return null;
   let t = String(v).trim().replace(/[^\d.,]/g, '');
   if (t.includes(',')) t = t.replace(/\./g, '').replace(',', '.');
+  else if (/^\d{1,3}(\.\d{3})+$/.test(t)) t = t.replace(/\./g, ''); // "6.000" = seis mil
   const n = Number(t);
   return Number.isFinite(n) && n >= 0 && n < 100000 ? Math.round(n * 100) / 100 : NaN;
 };
@@ -591,7 +766,78 @@ async function handle(req, res) {
       if (m === 'DELETE') { fs.rmSync(file, { force: true }); return send(res, 200, { ok: true }); }
     }
 
-    if (p === '/api/admin/prices' && m === 'GET') return send(res, 200, { services: SERVICES.map((sv) => ({ id: sv.id, name: sv.name, group: sv.group })), prices: pricesMap() });
+    if (p === '/api/admin/prices' && m === 'GET') return send(res, 200, { services: SERVICES.map((sv) => ({ id: sv.id, name: sv.name, group: sv.group, minutes: sv.minutes })), prices: pricesMap() });
+
+    // Ajustes do negócio (nome na assinatura, CREFITO, Pix, meta, regras de falta e intervalo)
+    if (p === '/api/admin/settings' && m === 'GET') return send(res, 200, { settings: settingsPublic(), methods: PAY_METHODS });
+    if (p === '/api/admin/settings' && m === 'PUT') {
+      const b = await readJson(req);
+      const before = faltaConta();
+      const errs = [];
+      for (const [k, v] of Object.entries(b || {})) {
+        if (!Object.hasOwn(SETTINGS_DEFAULT, k)) continue;
+        if (k === 'meta') { const n = parseMoney(v); if (Number.isNaN(n)) { errs.push('Meta inválida.'); continue; } cfgSet(k, n == null ? '' : n); continue; }
+        if (k === 'intervalo') { const n = Math.round(Number(v)); if (!(n >= 0 && n <= 180)) { errs.push('Intervalo entre 0 e 180 minutos.'); continue; } cfgSet(k, n); continue; }
+        if (k === 'antecedencia') { const n = Math.round(Number(v)); if (!(n >= 0 && n <= 168)) { errs.push('Antecedência entre 0 e 168 horas.'); continue; } cfgSet(k, n); continue; }
+        if (k === 'falta_conta') { cfgSet(k, v === true || v === '1' || v === 1 ? '1' : '0'); continue; }
+        cfgSet(k, clean(String(v ?? ''), k === 'pix' ? 120 : 80));
+      }
+      if (errs.length) return send(res, 422, { error: errs[0] });
+      if (before !== faltaConta()) for (const x of q.packages.all()) if (x.status === 'ativo' || x.status === 'concluido') syncPackage(x.id);
+      return send(res, 200, { settings: settingsPublic() });
+    }
+
+    // Pagamentos: parcial ou total, de um pacote ou de um atendimento avulso
+    if (p === '/api/admin/payments' && m === 'GET') {
+      const sp = url.searchParams, where = [], args = [];
+      const month = sp.get('month') || '';
+      if (/^\d{4}-\d{2}$/.test(month)) { where.push('day >= ? AND day < ?'); args.push(`${month}-01`, `${month}-32`); }
+      if (Number(sp.get('package'))) { where.push('package_id = ?'); args.push(Number(sp.get('package'))); }
+      if (Number(sp.get('booking'))) { where.push('booking_id = ?'); args.push(Number(sp.get('booking'))); }
+      const rows = db.prepare(`SELECT * FROM payments${where.length ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY day DESC, id DESC LIMIT 1000`).all(...args);
+      return send(res, 200, { payments: rows, total: sumOf(rows) });
+    }
+    if (p === '/api/admin/payments' && m === 'POST') {
+      const b = await readJson(req);
+      const amount = parseMoney(b.amount), method = PAY_METHODS.includes(b.method) ? b.method : 'pix';
+      const day = b.day ? clean(b.day, 10) : fmtDay(nowLocal());
+      if (!DAY_RE.test(day)) return send(res, 422, { error: 'Data inválida.' });
+      if (amount == null || Number.isNaN(amount) || amount <= 0) return send(res, 422, { error: 'Informe quanto recebeu.' });
+      let pkg = null, bk = null;
+      if (b.packageId) pkg = q.getPackage.get(Number(b.packageId));
+      else if (b.bookingId) { bk = q.get.get(Number(b.bookingId)); if (bk?.package_id) { pkg = q.getPackage.get(bk.package_id); bk = null; } }
+      if (!pkg && !bk) return send(res, 404, { error: 'Não achei o pacote ou atendimento desse pagamento.' });
+      const owner = pkg || bk;
+      let price = owner.price;
+      if (b.price !== undefined && b.price !== null && b.price !== '') {
+        const v = parseMoney(b.price);
+        if (v == null || Number.isNaN(v)) return send(res, 422, { error: 'Valor total inválido.' });
+        price = v;
+      }
+      const paidBefore = sumOf(pkg ? qp.byPkg.all(pkg.id) : qp.byBooking.all(bk.id));
+      if (price != null && amount > round2(price - paidBefore) + 0.005) {
+        const falta = Math.max(0, round2(price - paidBefore));
+        return send(res, 422, { error: falta ? `Isso passa do que falta receber (R$ ${falta.toFixed(2).replace('.', ',')}).` : 'Isso já está todo pago.' });
+      }
+      const now = new Date().toISOString();
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        if (price !== owner.price) db.prepare(`UPDATE ${pkg ? 'packages' : 'bookings'} SET price = ?, updated_at = ? WHERE id = ?`).run(price, now, owner.id);
+        const r = qp.insert.run(now, day, amount, method, bk ? bk.id : null, pkg ? pkg.id : null, clientKey(owner.phone), owner.name, clean(b.note, 120));
+        if (pkg) syncPaid(pkg.id);
+        db.exec('COMMIT');
+        const pay = db.prepare(`SELECT * FROM payments WHERE id = ?`).get(Number(r.lastInsertRowid));
+        return send(res, 201, { payment: pay, package: pkg ? packageSummary(q.getPackage.get(pkg.id)) : null, booking: bk ? withPackageInfo([q.get.get(bk.id)])[0] : null });
+      } catch (e) { db.exec('ROLLBACK'); throw e; }
+    }
+    const paym = p.match(/^\/api\/admin\/payments\/(\d+)$/);
+    if (paym && m === 'DELETE') {
+      const pay = db.prepare(`SELECT * FROM payments WHERE id = ?`).get(Number(paym[1]));
+      if (!pay) return send(res, 404, { error: 'Pagamento não encontrado.' });
+      db.prepare(`DELETE FROM payments WHERE id = ?`).run(pay.id);
+      if (pay.package_id) syncPaid(pay.package_id);
+      return send(res, 200, { ok: true });
+    }
     if (p === '/api/admin/prices' && m === 'PUT') {
       const b = await readJson(req);
       if (!SERVICE_IDS.has(b.service) || !Object.hasOwn(PLANS, b.plan)) return send(res, 422, { error: 'Atendimento ou plano inválido.' });
@@ -694,31 +940,73 @@ async function handle(req, res) {
       let anamnese = null; try { anamnese = note?.anamnese ? JSON.parse(note.anamnese) : null; } catch {}
       return send(res, 200, { client, bookings: withPackageInfo(rows), packages: pkgs, notes: note ? note.notes : '', anamnese });
     }
-    // Financeiro: avulso conta quando o atendimento é marcado como feito; pacote conta quando é marcado como pago.
+    // Financeiro: dinheiro entra quando um pagamento é registrado (Pix, dinheiro, cartão…), parcial ou total.
     if (p === '/api/admin/finance' && m === 'GET') {
       const month = /^\d{4}-\d{2}$/.test(url.searchParams.get('month') || '') ? url.searchParams.get('month') : fmtDay(nowLocal()).slice(0, 7);
-      const localMonth = (iso) => iso ? fmtDay(new Date(Date.parse(iso) - 3 * 3600 * 1000)).slice(0, 7) : '';
-      const done = db.prepare(`SELECT * FROM bookings WHERE status = 'concluido' AND package_id IS NULL`).all();
-      const pkgs = q.packages.all();
+      const today = fmtDay(nowLocal());
+      const pays = db.prepare(`SELECT * FROM payments`).all();
       const exps = db.prepare(`SELECT * FROM expenses`).all();
+      const bookings = q.list.all(), pkgs = q.packages.all();
+      const pkById = new Map(pkgs.map((x) => [x.id, x])), bkById = new Map(bookings.map((b) => [b.id, b]));
+      const paidBk = new Map(), paidPk = new Map();
+      for (const x of pays) {
+        if (x.package_id) paidPk.set(x.package_id, (paidPk.get(x.package_id) || 0) + x.amount);
+        else if (x.booking_id) paidBk.set(x.booking_id, (paidBk.get(x.booking_id) || 0) + x.amount);
+      }
       const months = [];
       for (let i = 5; i >= 0; i--) { const d = new Date(`${month}-15T12:00:00Z`); d.setUTCMonth(d.getUTCMonth() - i); months.push(fmtDay(d).slice(0, 7)); }
       const calc = (mo) => {
-        const av = done.filter((b) => b.slot.slice(0, 7) === mo);
-        const pk = pkgs.filter((x) => x.paid && localMonth(x.paid_at) === mo);
-        const avulsos = av.reduce((t, b) => t + (b.price || 0), 0), pacotes = pk.reduce((t, x) => t + (x.price || 0), 0);
-        const expenses = exps.filter((e) => e.day.slice(0, 7) === mo).reduce((t, e) => t + e.amount, 0);
-        return { month: mo, avulsos, pacotes, received: avulsos + pacotes, expenses, profit: avulsos + pacotes - expenses, avulsosCount: av.length, pacotesCount: pk.length, noPrice: av.filter((b) => b.price == null).length };
+        const pm = pays.filter((x) => x.day.slice(0, 7) === mo);
+        const received = sumOf(pm), pacotes = sumOf(pm.filter((x) => x.package_id));
+        const expenses = round2(exps.filter((e) => e.day.slice(0, 7) === mo).reduce((t, e) => t + e.amount, 0));
+        return { month: mo, received, pacotes, avulsos: round2(received - pacotes), expenses, profit: round2(received - expenses) };
       };
       const cur = calc(month);
+      const pm = pays.filter((x) => x.day.slice(0, 7) === month);
+      const byMethod = {};
+      for (const x of pm) byMethod[x.method] = round2((byMethod[x.method] || 0) + x.amount);
       const byService = {};
-      for (const b of done.filter((x) => x.slot.slice(0, 7) === month)) { const k = byService[b.service] ||= { service: b.service, total: 0, count: 0 }; k.total += b.price || 0; k.count++; }
-      for (const x of pkgs.filter((x) => x.paid && localMonth(x.paid_at) === month)) { const k = byService[x.service] ||= { service: x.service, total: 0, count: 0 }; k.total += x.price || 0; k.count++; }
-      const sessionsDone = db.prepare(`SELECT COUNT(*) c FROM bookings WHERE status = 'concluido' AND slot >= ? AND slot < ?`).get(`${month}-01`, `${month}-32`).c;
-      const toReceive = pkgs.filter((x) => (x.status === 'ativo' || x.status === 'concluido') && !x.paid).reduce((t, x) => t + (x.price || 0), 0);
+      for (const x of pm) {
+        const o = x.package_id ? pkById.get(x.package_id) : bkById.get(x.booking_id);
+        const k = (byService[o?.service || 'outro'] ||= { service: o?.service || 'outro', total: 0, count: 0 });
+        k.total = round2(k.total + x.amount); k.count++;
+      }
+      const inMonth = bookings.filter((b) => b.slot.slice(0, 7) === month);
+      const done = inMonth.filter((b) => b.status === 'concluido');
+      const missed = inMonth.filter((b) => b.status === 'faltou').length, canceled = inMonth.filter((b) => b.status === 'cancelado').length;
+      // Valor do que foi atendido no mês (sessão de pacote vale o pacote dividido pelas sessões)
+      let produced = 0, priced = 0;
+      for (const b of done) {
+        const pk = b.package_id ? pkById.get(b.package_id) : null;
+        const v = pk ? (pk.price != null ? pk.price / pk.sessions : null) : b.price;
+        if (v != null) { produced += v; priced++; }
+      }
+      const upcoming = inMonth.filter((b) => (b.status === 'confirmado' || b.status === 'pendente') && b.slot.slice(0, 10) >= today);
+      const scheduledValue = round2(upcoming.filter((b) => !b.package_id && b.price != null).reduce((t, b) => t + Math.max(0, b.price - (paidBk.get(b.id) || 0)), 0));
+      const toReceiveList = [];
+      for (const x of pkgs) {
+        if (!(x.status === 'ativo' || x.status === 'concluido') || x.price == null) continue;
+        const bal = round2(x.price - (paidPk.get(x.id) || 0));
+        if (bal > 0.005) toReceiveList.push({ kind: 'pacote', id: x.id, name: x.name, phone: x.phone, service: x.service, price: x.price, paid: round2(paidPk.get(x.id) || 0), balance: bal, day: x.start_day, sessions: x.sessions, status: x.status });
+      }
+      for (const b of bookings) {
+        if (b.package_id || b.status !== 'concluido' || b.price == null) continue;
+        const bal = round2(b.price - (paidBk.get(b.id) || 0));
+        if (bal > 0.005) toReceiveList.push({ kind: 'avulso', id: b.id, name: b.name, phone: b.phone, service: b.service, price: b.price, paid: round2(paidBk.get(b.id) || 0), balance: bal, day: b.slot.slice(0, 10), slot: b.slot });
+      }
+      toReceiveList.sort((a, b) => a.day.localeCompare(b.day));
+      const noPrice = bookings.filter((b) => !b.package_id && b.status === 'concluido' && b.price == null).length + pkgs.filter((x) => (x.status === 'ativo' || x.status === 'concluido') && x.price == null).length;
+      const metaN = Number(cfg('meta')), meta = metaN > 0 ? metaN : null;
       const expByCat = {};
-      for (const e of exps.filter((e) => e.day.slice(0, 7) === month)) expByCat[e.category] = (expByCat[e.category] || 0) + e.amount;
-      return send(res, 200, { ...cur, sessionsDone, toReceive, byService: Object.values(byService).sort((a, b) => b.total - a.total), expensesByCategory: expByCat, history: months.map(calc) });
+      for (const e of exps.filter((e) => e.day.slice(0, 7) === month)) expByCat[e.category] = round2((expByCat[e.category] || 0) + e.amount);
+      return send(res, 200, {
+        ...cur, byMethod, byService: Object.values(byService).sort((a, b) => b.total - a.total), paymentsCount: pm.length,
+        sessionsDone: done.length, missed, canceled, missRate: done.length + missed ? Math.round((missed / (done.length + missed)) * 100) : 0,
+        produced: round2(produced), ticket: priced ? round2(produced / priced) : null, scheduledValue, upcomingCount: upcoming.length,
+        toReceive: round2(toReceiveList.reduce((t, x) => t + x.balance, 0)), toReceiveList, noPrice,
+        meta, metaPct: meta ? Math.round((cur.received / meta) * 100) : null, isCurrent: month === today.slice(0, 7),
+        expensesByCategory: expByCat, history: months.map(calc),
+      });
     }
     if (p === '/api/admin/expenses' && m === 'GET') {
       const month = url.searchParams.get('month') || '';
@@ -753,6 +1041,10 @@ async function handle(req, res) {
         for (const r of rows) db.prepare(`UPDATE bookings SET name = ?, phone = ?, address = ?, updated_at = ? WHERE id = ?`).run(name ?? r.name, phone ?? r.phone, address ?? r.address, now, r.id);
         for (const x of pk) db.prepare(`UPDATE packages SET name = ?, phone = ?, address = ?, updated_at = ? WHERE id = ?`).run(name ?? x.name, phone ?? x.phone, address ?? x.address, now, x.id);
         if (phone && clientKey(phone) !== key) db.prepare(`UPDATE OR REPLACE client_notes SET key = ? WHERE key = ?`).run(clientKey(phone), key);
+        if (name !== null || phone !== null) {
+          for (const r of rows) db.prepare(`UPDATE payments SET client_key = ?, name = ? WHERE booking_id = ?`).run(clientKey(phone ?? r.phone), name ?? r.name, r.id);
+          for (const x of pk) db.prepare(`UPDATE payments SET client_key = ?, name = ? WHERE package_id = ?`).run(clientKey(phone ?? x.phone), name ?? x.name, x.id);
+        }
         if (b.anamnese !== undefined) {
           const an = {};
           if (b.anamnese && typeof b.anamnese === 'object') for (const [k, v] of Object.entries(b.anamnese).slice(0, 60)) if (/^[a-z_]{1,30}$/.test(k)) an[k] = Array.isArray(v) ? v.slice(0, 30).map((x) => String(x).slice(0, 60)) : typeof v === 'boolean' || typeof v === 'number' ? v : String(v ?? '').slice(0, 2000);
@@ -770,8 +1062,8 @@ async function handle(req, res) {
       const ids = q.list.all().filter((r) => clientKey(r.phone) === key).map((r) => r.id), pk = q.packages.all().filter((x) => clientKey(x.phone) === key).map((x) => x.id);
       db.exec('BEGIN IMMEDIATE');
       try {
-        for (const id of ids) db.prepare(`DELETE FROM bookings WHERE id = ?`).run(id);
-        for (const id of pk) db.prepare(`DELETE FROM packages WHERE id = ?`).run(id);
+        for (const id of ids) { db.prepare(`DELETE FROM payments WHERE booking_id = ?`).run(id); db.prepare(`DELETE FROM bookings WHERE id = ?`).run(id); }
+        for (const id of pk) { db.prepare(`DELETE FROM payments WHERE package_id = ?`).run(id); db.prepare(`DELETE FROM packages WHERE id = ?`).run(id); }
         db.prepare(`DELETE FROM client_notes WHERE key = ?`).run(key);
         db.exec('COMMIT');
       } catch (e) { db.exec('ROLLBACK'); throw e; }
@@ -782,7 +1074,13 @@ async function handle(req, res) {
     if (bdm && m === 'DELETE') {
       const row = q.get.get(Number(bdm[1]));
       if (!row) return send(res, 404, { error: 'Atendimento não encontrado.' });
-      db.prepare(`DELETE FROM bookings WHERE id = ?`).run(row.id);
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        db.prepare(`DELETE FROM payments WHERE booking_id = ?`).run(row.id);
+        db.prepare(`DELETE FROM bookings WHERE id = ?`).run(row.id);
+        if (row.package_id) syncPackage(row.package_id);
+        db.exec('COMMIT');
+      } catch (e) { db.exec('ROLLBACK'); throw e; }
       return send(res, 200, { ok: true });
     }
     // Excluir um pacote com as sessões dele
@@ -791,24 +1089,31 @@ async function handle(req, res) {
       const pkg = q.getPackage.get(Number(pdm[1]));
       if (!pkg) return send(res, 404, { error: 'Pacote não encontrado.' });
       db.exec('BEGIN IMMEDIATE');
-      try { db.prepare(`DELETE FROM bookings WHERE package_id = ?`).run(pkg.id); db.prepare(`DELETE FROM packages WHERE id = ?`).run(pkg.id); db.exec('COMMIT'); }
+      try { db.prepare(`DELETE FROM payments WHERE package_id = ?`).run(pkg.id); db.prepare(`DELETE FROM bookings WHERE package_id = ?`).run(pkg.id); db.prepare(`DELETE FROM packages WHERE id = ?`).run(pkg.id); db.exec('COMMIT'); }
       catch (e) { db.exec('ROLLBACK'); throw e; }
       return send(res, 200, { ok: true });
     }
 
-    // Horários de um dia para quem agenda pelo painel/app: grade padrão, ocupados e folga
+    // Horários de um dia para quem agenda pelo painel/app: grade padrão, ocupados (com até que horas), folga
+    // e quais horários da grade batem com outro atendimento (considerando a duração e o intervalo de deslocamento).
     if (p === '/api/admin/day-slots' && m === 'GET') {
       const day = url.searchParams.get('day') || '';
       if (!DAY_RE.test(day)) return send(res, 422, { error: 'Data inválida.' });
+      const service = SERVICE_IDS.has(url.searchParams.get('service')) ? url.searchParams.get('service') : null;
+      const exclude = (url.searchParams.get('exclude') || '').split(',').map(Number).filter(Boolean);
       const wd = new Date(`${day}T12:00:00Z`).getUTCDay(), hours = SCHEDULE.days[wd];
       const times = [];
       if (hours) for (let mm = toMin(hours[0]); mm + 60 <= toMin(hours[1]); mm += SCHEDULE.stepMinutes) times.push(`${pad(Math.floor(mm / 60))}:${pad(mm % 60)}`);
-      const taken = db.prepare(`SELECT slot, name FROM bookings WHERE slot >= ? AND slot < ? AND status IN ('pendente','confirmado') ORDER BY slot`).all(day, addDays(day, 1)).map((r) => ({ time: r.slot.slice(11), name: r.name }));
+      const taken = db.prepare(`SELECT id, slot, name, service FROM bookings WHERE slot >= ? AND slot < ? AND status IN ('pendente','confirmado') ORDER BY slot`).all(day, addDays(day, 1))
+        .filter((r) => !exclude.includes(r.id)).map((r) => ({ id: r.id, time: r.slot.slice(11), until: hhmm(slotMin(r.slot) + durOf(r.service)), name: r.name }));
+      const conflicts = {};
+      for (const t of times) { const c = conflictFor(`${day}T${t}`, service ? durOf(service) : 60, exclude); if (c) conflicts[t] = { name: c.name, exact: c.exact, gap: c.gap, slot: c.slot, until: c.until }; }
       const block = q.blocks.all(day).find((x) => x.day === day) || null;
-      return send(res, 200, { day, times, taken, blocked: block, open: Boolean(hours) });
+      return send(res, 200, { day, times, taken, conflicts, blocked: block, open: Boolean(hours), buffer: intervalo(), minutes: service ? durOf(service) : 60 });
     }
 
     // Agendar pelo painel/app: já entra confirmado. Pode criar avulso, criar pacote ou encaixar sessões num pacote.
+    // Horário que encosta em outro atendimento volta 409 com "forcar"; o app pergunta e reenvia com force.
     if (p === '/api/admin/bookings' && m === 'POST') {
       const b = await readJson(req);
       const slots = [...new Set((Array.isArray(b.slots) ? b.slots : [b.slot]).map((x) => clean(x, 16)).filter(Boolean))].sort();
@@ -820,8 +1125,8 @@ async function handle(req, res) {
         pkg = q.getPackage.get(Number(b.packageId));
         if (!pkg) return send(res, 404, { error: 'Pacote não encontrado.' });
         if (['cancelado', 'recusado'].includes(pkg.status)) return send(res, 409, { error: 'Esse pacote foi encerrado.' });
-        const ativos = q.packageSessions.all(pkg.id).filter((x) => !['cancelado', 'recusado'].includes(x.status)).length;
-        if (ativos + slots.length > pkg.sessions) return send(res, 409, { error: `Esse pacote só tem mais ${Math.max(0, pkg.sessions - ativos)} sessão(ões) para agendar.` });
+        const u = pkgUsage(q.packageSessions.all(pkg.id));
+        if (u.occupied + slots.length > pkg.sessions) return send(res, 409, { error: `Esse pacote só tem mais ${Math.max(0, pkg.sessions - u.occupied)} sessão(ões) para agendar.` });
       }
       const data = pkg ? { name: pkg.name, phone: pkg.phone, service: pkg.service, address: pkg.address } : { name: clean(b.name, 80), phone: clean(b.phone, 30), service: clean(b.service, 40), address: clean(b.address, 200) };
       const forWhom = clean(b.forWhom, 80), notes = clean(b.notes, 600);
@@ -832,10 +1137,22 @@ async function handle(req, res) {
         if (!SERVICE_IDS.has(data.service)) return send(res, 422, { error: 'Escolha o atendimento.' });
         if (sessions > 1 && slots.length > sessions) return send(res, 422, { error: `O pacote tem ${sessions} sessões.` });
       }
+      const price = pkg ? null : b.price != null && b.price !== '' ? parseMoney(b.price) : priceOf(data.service, sessions > 1 ? `pacote${sessions}` : 'avulso');
+      if (Number.isNaN(price)) return send(res, 422, { error: 'Valor inválido.' });
+      // Pagamento já recebido na hora de agendar (pacote novo ou um avulso)
+      const pay = b.payment && b.payment.amount ? { amount: parseMoney(b.payment.amount), method: PAY_METHODS.includes(b.payment.method) ? b.payment.method : 'pix' } : null;
+      if (pay && (pay.amount == null || Number.isNaN(pay.amount) || pay.amount <= 0)) return send(res, 422, { error: 'Valor recebido inválido.' });
+      if (pay && pkg) return send(res, 422, { error: 'Registre o pagamento pelo pacote.' });
+      if (pay && sessions === 1 && slots.length > 1) return send(res, 422, { error: 'Registre o pagamento em cada atendimento.' });
+      if (pay && price != null && pay.amount > price + 0.005) return send(res, 422, { error: 'O valor recebido passa do valor combinado.' });
       db.exec('BEGIN IMMEDIATE');
       try {
-        const busy = slots.find((x) => q.slotTaken.get(x));
-        if (busy) { db.exec('ROLLBACK'); return send(res, 409, { error: `Já tem atendimento em ${busy.slice(8, 10)}/${busy.slice(5, 7)} às ${busy.slice(11)}.` }); }
+        const extra = [];
+        for (const x of slots) {
+          const c = conflictFor(x, durOf(data.service), [], extra);
+          if (c && (c.exact || !b.force)) { db.exec('ROLLBACK'); return send(res, 409, { error: conflictMsg(c), conflito: { ...c, novo: x }, forcar: !c.exact }); }
+          extra.push({ slot: x, service: data.service, name: data.name });
+        }
         const now = new Date().toISOString();
         let packageId = pkg ? pkg.id : null;
         if (!pkg && sessions > 1) {
@@ -843,77 +1160,90 @@ async function handle(req, res) {
           const end = addDays(start, PACKAGE_WINDOW_DAYS - 1) > last ? addDays(start, PACKAGE_WINDOW_DAYS - 1) : last;
           const r = q.insertPackage.run(now, data.name, data.phone, data.service, sessions, start, end, data.address);
           packageId = Number(r.lastInsertRowid);
-          const price = b.price != null && b.price !== '' ? parseMoney(b.price) : priceOf(data.service, `pacote${sessions}`);
-          db.prepare(`UPDATE packages SET status = 'ativo', price = ?, updated_at = ? WHERE id = ?`).run(Number.isNaN(price) ? null : price, now, packageId);
+          db.prepare(`UPDATE packages SET status = 'ativo', price = ?, updated_at = ? WHERE id = ?`).run(price, now, packageId);
         }
         if (pkg) {
           const last = slots[slots.length - 1].slice(0, 10);
           if (last > pkg.end_day) db.prepare(`UPDATE packages SET end_day = ?, updated_at = ? WHERE id = ?`).run(last, now, pkg.id);
           if (pkg.status === 'pendente') db.prepare(`UPDATE packages SET status = 'ativo', updated_at = ? WHERE id = ?`).run(now, pkg.id);
+          if (pkg.status === 'concluido') db.prepare(`UPDATE packages SET status = 'ativo', updated_at = ? WHERE id = ?`).run(now, pkg.id);
         }
         const ids = [];
         for (const x of slots) {
           const r = q.insert.run(now, data.name, data.phone, data.service, x, data.address, forWhom, notes, packageId);
           const id = Number(r.lastInsertRowid); ids.push(id);
           db.prepare(`UPDATE bookings SET status = 'confirmado', updated_at = ? WHERE id = ?`).run(now, id);
-          if (!packageId) {
-            const price = b.price != null && b.price !== '' ? parseMoney(b.price) : priceOf(data.service, 'avulso');
-            if (price != null && !Number.isNaN(price)) db.prepare(`UPDATE bookings SET price = ? WHERE id = ?`).run(price, id);
-          }
+          if (!packageId && price != null) db.prepare(`UPDATE bookings SET price = ? WHERE id = ?`).run(price, id);
+        }
+        if (pay) {
+          qp.insert.run(now, fmtDay(nowLocal()), pay.amount, pay.method, packageId ? null : ids[0], packageId, clientKey(data.phone), data.name, '');
+          if (packageId) syncPaid(packageId);
         }
         db.exec('COMMIT');
-        return send(res, 201, { ok: true, packageId, bookings: withPackageInfo(ids.map((id) => q.get.get(id))) });
+        return send(res, 201, { ok: true, packageId, bookings: withPackageInfo(ids.map((id) => q.get.get(id))), package: packageId ? packageSummary(q.getPackage.get(packageId)) : null });
       } catch (e) { db.exec('ROLLBACK'); throw e; }
     }
 
+    // Editar um atendimento: detalhes, valor, evolução, horário (remarcar) e situação, tudo numa chamada só.
     const bm = p.match(/^\/api\/admin\/bookings\/(\d+)$/);
     if (bm && m === 'PATCH') {
       const b = await readJson(req);
-      // Remarcar: muda só o horário
-      if (b.status === undefined && b.slot === undefined && ['service', 'address', 'forWhom', 'notes'].some((k) => b[k] !== undefined)) {
-        const row = q.get.get(Number(bm[1]));
-        if (!row) return send(res, 404, { error: 'Atendimento não encontrado.' });
-        if (b.service !== undefined && !SERVICE_IDS.has(b.service)) return send(res, 422, { error: 'Escolha o atendimento.' });
-        const v = { service: b.service ?? row.service, address: b.address !== undefined ? clean(b.address, 200) : row.address, for_whom: b.forWhom !== undefined ? clean(b.forWhom, 80) : row.for_whom, notes: b.notes !== undefined ? clean(b.notes, 600) : row.notes };
-        db.prepare(`UPDATE bookings SET service = ?, address = ?, for_whom = ?, notes = ?, updated_at = ? WHERE id = ?`).run(v.service, v.address, v.for_whom, v.notes, new Date().toISOString(), row.id);
-        if (b.price !== undefined && !row.package_id) { const pr = parseMoney(b.price); if (!Number.isNaN(pr)) db.prepare(`UPDATE bookings SET price = ? WHERE id = ?`).run(pr, row.id); }
-        return send(res, 200, { booking: q.get.get(row.id) });
+      const row = q.get.get(Number(bm[1]));
+      if (!row) return send(res, 404, { error: 'Atendimento não encontrado.' });
+      const set = {};
+      if (b.service !== undefined) { if (!SERVICE_IDS.has(b.service)) return send(res, 422, { error: 'Escolha o atendimento.' }); set.service = b.service; }
+      if (b.address !== undefined) set.address = clean(b.address, 200);
+      if (b.forWhom !== undefined) set.for_whom = clean(b.forWhom, 80);
+      if (b.notes !== undefined) set.notes = clean(b.notes, 600);
+      if (b.evolution !== undefined) set.evolution = String(b.evolution ?? '').trim().slice(0, 4000);
+      for (const [k, col] of [['painBefore', 'pain_before'], ['painAfter', 'pain_after']]) {
+        if (b[k] === undefined) continue;
+        const v = b[k] === null || b[k] === '' ? null : Math.round(Number(b[k]));
+        if (v !== null && !(v >= 0 && v <= 10)) return send(res, 422, { error: 'A dor vai de 0 a 10.' });
+        set[col] = v;
       }
-      if (b.price !== undefined && b.status === undefined && b.slot === undefined) {
-        const row = q.get.get(Number(bm[1]));
-        if (!row) return send(res, 404, { error: 'Pedido não encontrado.' });
+      if (b.price !== undefined && !row.package_id) {
         const v = parseMoney(b.price);
         if (Number.isNaN(v)) return send(res, 422, { error: 'Valor inválido.' });
-        db.prepare(`UPDATE bookings SET price = ?, updated_at = ? WHERE id = ?`).run(v, new Date().toISOString(), row.id);
-        return send(res, 200, { booking: q.get.get(row.id) });
+        set.price = v;
       }
-      if (b.slot !== undefined && b.status === undefined) {
-        const row = q.get.get(Number(bm[1]));
-        if (!row) return send(res, 404, { error: 'Pedido não encontrado.' });
-        const slot = clean(b.slot, 16);
+      let slot = row.slot;
+      if (b.slot !== undefined) {
+        slot = clean(b.slot, 16);
         if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(slot)) return send(res, 422, { error: 'Horário inválido.' });
-        if (slot !== row.slot && q.slotTaken.get(slot)) return send(res, 409, { error: 'Já existe outro atendimento nesse horário.' });
-        const now = new Date().toISOString();
-        db.prepare(`UPDATE bookings SET slot = ?, updated_at = ? WHERE id = ?`).run(slot, now, row.id);
-        if (row.package_id) { const pk = q.getPackage.get(row.package_id); if (slot.slice(0, 10) > pk.end_day) db.prepare(`UPDATE packages SET end_day = ?, updated_at = ? WHERE id = ?`).run(slot.slice(0, 10), now, pk.id); }
-        return send(res, 200, { booking: q.get.get(row.id) });
+        if (slot !== row.slot) set.slot = slot;
       }
-      if (!STATUSES.includes(b.status)) return send(res, 422, { error: 'Status inválido.' });
-      const row = q.get.get(Number(bm[1]));
-      if (!row) return send(res, 404, { error: 'Pedido não encontrado.' });
-      if (BLOCKING.includes(b.status) && !BLOCKING.includes(row.status) && q.slotTaken.get(row.slot)) {
-        return send(res, 409, { error: 'Já existe outro atendimento nesse horário.' });
+      let status = row.status;
+      if (b.status !== undefined) {
+        if (!STATUSES.includes(b.status)) return send(res, 422, { error: 'Status inválido.' });
+        status = b.status;
+        if (status !== row.status) set.status = status;
       }
+      // Quem volta a ocupar a agenda (ou muda de horário/atendimento) não pode bater com outro atendimento
+      if (BLOCKING.includes(status) && (set.slot || !BLOCKING.includes(row.status) || (set.service && set.service !== row.service))) {
+        const c = conflictFor(slot, durOf(set.service || row.service), [row.id]);
+        if (c && (c.exact || !b.force)) return send(res, 409, { error: conflictMsg(c), conflito: c, forcar: !c.exact });
+      }
+      // Pacote: não dá para reativar sessão se o pacote já está cheio
+      if (row.package_id && set.status && !['cancelado', 'recusado'].includes(status) && ['cancelado', 'recusado'].includes(row.status)) {
+        const pk = q.getPackage.get(row.package_id), u = pkgUsage(q.packageSessions.all(pk.id));
+        if (u.occupied >= pk.sessions) return send(res, 409, { error: `O pacote já tem as ${pk.sessions} sessões marcadas ou feitas.` });
+      }
+      if (!Object.keys(set).length) return send(res, 200, { booking: withPackageInfo([row])[0] });
       const now = new Date().toISOString();
-      q.setStatus.run(b.status, now, row.id);
-      if (row.package_id) {
-        const pkg = q.getPackage.get(row.package_id);
-        const sessions = q.packageSessions.all(pkg.id);
-        if (pkg.status === 'ativo' && sessions.filter((s) => s.status === 'concluido').length >= pkg.sessions) {
-          q.setPackage.run('concluido', pkg.price, pkg.paid, pkg.paid_at, now, pkg.id);
+      set.updated_at = now;
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const cols = Object.keys(set);
+        db.prepare(`UPDATE bookings SET ${cols.map((k) => `${k} = ?`).join(', ')} WHERE id = ?`).run(...cols.map((k) => set[k]), row.id);
+        if (row.package_id) {
+          const pk = q.getPackage.get(row.package_id);
+          if (set.slot && slot.slice(0, 10) > pk.end_day) db.prepare(`UPDATE packages SET end_day = ?, updated_at = ? WHERE id = ?`).run(slot.slice(0, 10), now, pk.id);
+          if (set.status) syncPackage(pk.id, now);
         }
-      }
-      return send(res, 200, { booking: q.get.get(row.id) });
+        db.exec('COMMIT');
+      } catch (e) { db.exec('ROLLBACK'); throw e; }
+      return send(res, 200, { booking: withPackageInfo([q.get.get(row.id)])[0] });
     }
 
     if (p === '/api/admin/packages' && m === 'GET') {
@@ -923,9 +1253,10 @@ async function handle(req, res) {
       const summary = {
         active: all.filter((x) => x.status === 'ativo').length,
         pending: all.filter((x) => x.status === 'pendente').length,
-        toReceive: money.reduce((t, x) => t + (x.price || 0), 0),
+        toReceive: round2(money.reduce((t, x) => t + (x.balance || 0), 0)),
         noPrice: money.filter((x) => x.price == null).length,
         endingSoon: all.filter((x) => x.status === 'ativo' && x.daysLeft <= 7).length,
+        expired: all.filter((x) => x.status === 'ativo' && x.expired && x.remaining > 0).length,
       };
       let rows = all;
       const st = sp.get('status');
@@ -963,7 +1294,7 @@ async function handle(req, res) {
       }
       if (b.sessions !== undefined) {
         const n = Math.floor(Number(b.sessions));
-        const used = q.packageSessions.all(pkg.id).filter((x) => !['cancelado', 'recusado'].includes(x.status)).length;
+        const used = pkgUsage(q.packageSessions.all(pkg.id)).occupied;
         if (!(n >= 1 && n <= 60)) return send(res, 422, { error: 'Número de sessões inválido.' });
         if (n < used) return send(res, 409, { error: `Já tem ${used} sessões marcadas ou feitas nesse pacote.` });
         db.prepare(`UPDATE packages SET sessions = ? WHERE id = ?`).run(n, pkg.id);
@@ -977,17 +1308,24 @@ async function handle(req, res) {
         if (!DAY_RE.test(b.endDay || '') || b.endDay < pkg.start_day) return send(res, 422, { error: 'Data final inválida.' });
         db.prepare(`UPDATE packages SET end_day = ? WHERE id = ?`).run(b.endDay, pkg.id);
       }
-      let paid = pkg.paid, paidAt = pkg.paid_at;
-      if (b.paid !== undefined) { paid = b.paid ? 1 : 0; paidAt = b.paid ? now : null; }
       db.exec('BEGIN IMMEDIATE');
       try {
-        q.setPackage.run(status, price, paid, paidAt, now, pkg.id);
+        q.setPackage.run(status, price, pkg.paid, pkg.paid_at, now, pkg.id);
+        // Atalho antigo do painel: "marcar pago" registra o que falta; "desfazer" apaga os pagamentos do pacote
+        if (b.paid === true) {
+          const falta = price != null ? round2(price - sumOf(qp.byPkg.all(pkg.id))) : 0;
+          if (falta > 0.005) qp.insert.run(now, fmtDay(nowLocal()), falta, PAY_METHODS.includes(b.method) ? b.method : 'pix', null, pkg.id, clientKey(pkg.phone), pkg.name, '');
+          else if (price == null) { db.exec('ROLLBACK'); return send(res, 422, { error: 'Defina o valor do pacote antes de marcar como pago.' }); }
+        }
+        if (b.paid === false) db.prepare(`DELETE FROM payments WHERE package_id = ?`).run(pkg.id);
+        syncPaid(pkg.id);
         // Confirmar o pacote confirma todas as sessões pedidas; recusar/cancelar libera os horários.
         if (status !== pkg.status) {
           if (status === 'ativo') q.setPackageSessions.run('confirmado', now, pkg.id, 'pendente');
           if (status === 'recusado') q.setPackageSessions.run('recusado', now, pkg.id, 'pendente');
           if (status === 'cancelado') { q.setPackageSessions.run('cancelado', now, pkg.id, 'pendente'); q.setPackageSessions.run('cancelado', now, pkg.id, 'confirmado'); }
         }
+        if (b.sessions !== undefined && (status === 'ativo' || status === 'concluido')) syncPackage(pkg.id, now);
         db.exec('COMMIT');
       } catch (e) { db.exec('ROLLBACK'); throw e; }
       return send(res, 200, { package: packageSummary(q.getPackage.get(pkg.id)) });

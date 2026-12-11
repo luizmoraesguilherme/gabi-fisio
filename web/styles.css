@@ -426,6 +426,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--fita-azul); outl
 .tbl tr.status-recusado, .tbl tr.status-cancelado { opacity: .65; }
 .tag-confirmado { border-color: var(--ok); color: var(--ok); }
 .tag-concluido { border-color: #9FB0BF; color: var(--tinta-suave); background: var(--nevoa); }
+.tag-faltou { border-color: #C0392B; color: #A5281B; }
 .tag-pendente, .tag-p-pendente { border-color: var(--fita-rosa); color: #A23A5B; }
 .tag-p-ativo { border-color: var(--fita-azul); color: var(--fita-azul-escura); }
 .tag-p-concluido { background: var(--nevoa); }
