@@ -136,6 +136,10 @@ if (!db.prepare(`PRAGMA table_info(bookings)`).all().some((c) => c.name === 'pac
   db.exec(`ALTER TABLE bookings ADD COLUMN package_id INTEGER REFERENCES packages(id)`);
 }
 
+if (!db.prepare(`PRAGMA table_info(client_notes)`).all().some((c) => c.name === 'anamnese')) {
+  db.exec(`ALTER TABLE client_notes ADD COLUMN anamnese TEXT`);
+}
+
 if (!db.prepare(`PRAGMA table_info(bookings)`).all().some((c) => c.name === 'price')) {
   db.exec(`ALTER TABLE bookings ADD COLUMN price REAL`);
 }
@@ -686,8 +690,9 @@ async function handle(req, res) {
       if (!client) return send(res, 404, { error: 'Cliente não encontrado.' });
       const rows = q.list.all().filter((r) => clientKey(r.phone) === client.key).reverse();
       const pkgs = q.packages.all().filter((x) => clientKey(x.phone) === client.key).reverse().map(packageSummary);
-      const note = db.prepare(`SELECT notes FROM client_notes WHERE key = ?`).get(client.key);
-      return send(res, 200, { client, bookings: withPackageInfo(rows), packages: pkgs, notes: note ? note.notes : '' });
+      const note = db.prepare(`SELECT notes, anamnese FROM client_notes WHERE key = ?`).get(client.key);
+      let anamnese = null; try { anamnese = note?.anamnese ? JSON.parse(note.anamnese) : null; } catch {}
+      return send(res, 200, { client, bookings: withPackageInfo(rows), packages: pkgs, notes: note ? note.notes : '', anamnese });
     }
     // Financeiro: avulso conta quando o atendimento é marcado como feito; pacote conta quando é marcado como pago.
     if (p === '/api/admin/finance' && m === 'GET') {
@@ -748,6 +753,12 @@ async function handle(req, res) {
         for (const r of rows) db.prepare(`UPDATE bookings SET name = ?, phone = ?, address = ?, updated_at = ? WHERE id = ?`).run(name ?? r.name, phone ?? r.phone, address ?? r.address, now, r.id);
         for (const x of pk) db.prepare(`UPDATE packages SET name = ?, phone = ?, address = ?, updated_at = ? WHERE id = ?`).run(name ?? x.name, phone ?? x.phone, address ?? x.address, now, x.id);
         if (phone && clientKey(phone) !== key) db.prepare(`UPDATE OR REPLACE client_notes SET key = ? WHERE key = ?`).run(clientKey(phone), key);
+        if (b.anamnese !== undefined) {
+          const an = {};
+          if (b.anamnese && typeof b.anamnese === 'object') for (const [k, v] of Object.entries(b.anamnese).slice(0, 60)) if (/^[a-z_]{1,30}$/.test(k)) an[k] = Array.isArray(v) ? v.slice(0, 30).map((x) => String(x).slice(0, 60)) : typeof v === 'boolean' || typeof v === 'number' ? v : String(v ?? '').slice(0, 2000);
+          an.atualizado_em = now;
+          db.prepare(`INSERT INTO client_notes (key, notes, anamnese, updated_at) VALUES (?,'',?,?) ON CONFLICT(key) DO UPDATE SET anamnese = excluded.anamnese, updated_at = excluded.updated_at`).run(phone ? clientKey(phone) : key, JSON.stringify(an), now);
+        }
         if (b.notes !== undefined) db.prepare(`INSERT INTO client_notes (key, notes, updated_at) VALUES (?,?,?) ON CONFLICT(key) DO UPDATE SET notes = excluded.notes, updated_at = excluded.updated_at`).run(phone ? clientKey(phone) : key, String(b.notes).slice(0, 4000), now);
         db.exec('COMMIT');
       } catch (e) { db.exec('ROLLBACK'); throw e; }
