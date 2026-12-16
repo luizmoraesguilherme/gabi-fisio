@@ -127,6 +127,13 @@ db.exec(`
     amount REAL NOT NULL
   );
   CREATE INDEX IF NOT EXISTS expenses_day ON expenses(day);
+  CREATE TABLE IF NOT EXISTS form_links (
+    token_hash TEXT PRIMARY KEY,
+    key TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    used_at TEXT
+  );
   CREATE TABLE IF NOT EXISTS contacts (
     key TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -383,6 +390,13 @@ function packageSummary(pkg) {
 // ---------- Consultas do painel ----------
 const fold = (t) => String(t ?? '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
 const digits = (t) => String(t ?? '').replace(/\D/g, '');
+const FORM_DAYS = 7;
+const hashToken = (t) => crypto.createHash('sha256').update(String(t)).digest('hex');
+function cleanAnamnese(obj) {
+  const an = {};
+  if (obj && typeof obj === 'object' && !Array.isArray(obj)) for (const [k, v] of Object.entries(obj).slice(0, 60)) if (/^[a-z_]{1,30}$/.test(k)) an[k] = Array.isArray(v) ? v.slice(0, 30).map((x) => String(x).slice(0, 60)) : typeof v === 'boolean' || typeof v === 'number' ? v : String(v ?? '').slice(0, 2000);
+  return an;
+}
 const clientKey = (phone) => digits(phone).slice(-11);
 const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
 function matchesQuery(row, term) {
@@ -1038,6 +1052,48 @@ async function handle(req, res) {
     const em = p.match(/^\/api\/admin\/expenses\/(\d+)$/);
     if (em && m === 'DELETE') { db.prepare(`DELETE FROM expenses WHERE id = ?`).run(Number(em[1])); return send(res, 200, { ok: true }); }
 
+    // Link de anamnese para a cliente preencher sem login: token aleatório, guardado só o hash, 7 dias, uso único
+    const flm = p.match(/^\/api\/admin\/clients\/(\d+)\/form-link$/);
+    if (flm && m === 'POST') {
+      const key = flm[1];
+      const client = buildClients().find((c) => c.key === key);
+      if (!client) return send(res, 404, { error: 'Cliente não encontrada.' });
+      const token = crypto.randomBytes(24).toString('base64url');
+      const now = new Date(), expires = new Date(now.getTime() + FORM_DAYS * 86400000).toISOString();
+      db.prepare(`DELETE FROM form_links WHERE key = ? AND used_at IS NULL`).run(key);
+      db.prepare(`DELETE FROM form_links WHERE expires_at < ?`).run(now.toISOString());
+      db.prepare(`INSERT INTO form_links (token_hash, key, created_at, expires_at) VALUES (?,?,?,?)`).run(hashToken(token), key, now.toISOString(), expires);
+      return send(res, 201, { token, expiresAt: expires });
+    }
+    const fm = p.match(/^\/api\/admin\/forms\/([A-Za-z0-9_-]{20,64})$/);
+    if (fm) {
+      const link = db.prepare(`SELECT * FROM form_links WHERE token_hash = ?`).get(hashToken(fm[1]));
+      if (!link || link.expires_at < new Date().toISOString()) return send(res, 404, { error: 'Esse link expirou. Peça um novo para a Gabriela.' });
+      if (link.used_at) return send(res, 410, { error: 'Essa ficha já foi enviada. Obrigada!' });
+      const client = buildClients().find((c) => c.key === link.key);
+      if (!client) return send(res, 404, { error: 'Esse link expirou. Peça um novo para a Gabriela.' });
+      // Só o primeiro nome: nada da ficha atual sai pelo link
+      if (m === 'GET') return send(res, 200, { firstName: firstName(client.name), expiresAt: link.expires_at, profissional: cfg('nome') });
+      if (m === 'POST') {
+        const b = await readJson(req);
+        const novo = cleanAnamnese(b.anamnese);
+        for (const k of ['pressao', 'conduta', 'observacoes']) delete novo[k]; // campos da avaliação dela
+        if (!Object.keys(novo).length) return send(res, 422, { error: 'Preencha pelo menos um campo.' });
+        const now = new Date().toISOString();
+        db.exec('BEGIN IMMEDIATE');
+        try {
+          const old = db.prepare(`SELECT anamnese FROM client_notes WHERE key = ?`).get(link.key);
+          let atual = {}; try { atual = old?.anamnese ? JSON.parse(old.anamnese) : {}; } catch {}
+          for (const [k, v] of Object.entries(novo)) if (!(v === '' || v === null || (Array.isArray(v) && !v.length))) atual[k] = v;
+          atual.atualizado_em = now; atual.preenchida_pela_cliente_em = now;
+          db.prepare(`INSERT INTO client_notes (key, notes, anamnese, updated_at) VALUES (?,'',?,?) ON CONFLICT(key) DO UPDATE SET anamnese = excluded.anamnese, updated_at = excluded.updated_at`).run(link.key, JSON.stringify(atual), now);
+          db.prepare(`UPDATE form_links SET used_at = ? WHERE token_hash = ?`).run(now, link.token_hash);
+          db.exec('COMMIT');
+        } catch (e) { db.exec('ROLLBACK'); throw e; }
+        return send(res, 200, { ok: true });
+      }
+    }
+
     // Importar contatos (vCard da agenda do celular): cadastra quem ainda não é cliente, pulando telefone repetido
     if (p === '/api/admin/clients/import' && m === 'POST') {
       const b = await readJson(req);
@@ -1084,8 +1140,7 @@ async function handle(req, res) {
           for (const x of pk) db.prepare(`UPDATE payments SET client_key = ?, name = ? WHERE package_id = ?`).run(clientKey(phone ?? x.phone), name ?? x.name, x.id);
         }
         if (b.anamnese !== undefined) {
-          const an = {};
-          if (b.anamnese && typeof b.anamnese === 'object') for (const [k, v] of Object.entries(b.anamnese).slice(0, 60)) if (/^[a-z_]{1,30}$/.test(k)) an[k] = Array.isArray(v) ? v.slice(0, 30).map((x) => String(x).slice(0, 60)) : typeof v === 'boolean' || typeof v === 'number' ? v : String(v ?? '').slice(0, 2000);
+          const an = cleanAnamnese(b.anamnese);
           an.atualizado_em = now;
           db.prepare(`INSERT INTO client_notes (key, notes, anamnese, updated_at) VALUES (?,'',?,?) ON CONFLICT(key) DO UPDATE SET anamnese = excluded.anamnese, updated_at = excluded.updated_at`).run(phone ? clientKey(phone) : key, JSON.stringify(an), now);
         }
