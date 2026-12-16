@@ -127,6 +127,20 @@ db.exec(`
     amount REAL NOT NULL
   );
   CREATE INDEX IF NOT EXISTS expenses_day ON expenses(day);
+  CREATE TABLE IF NOT EXISTS form_links (
+    token_hash TEXT PRIMARY KEY,
+    key TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    used_at TEXT
+  );
+  CREATE TABLE IF NOT EXISTS contacts (
+    key TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    phone TEXT NOT NULL,
+    address TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+  );
   CREATE TABLE IF NOT EXISTS client_notes (
     key TEXT PRIMARY KEY,
     notes TEXT NOT NULL DEFAULT '',
@@ -376,6 +390,13 @@ function packageSummary(pkg) {
 // ---------- Consultas do painel ----------
 const fold = (t) => String(t ?? '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
 const digits = (t) => String(t ?? '').replace(/\D/g, '');
+const FORM_DAYS = 7;
+const hashToken = (t) => crypto.createHash('sha256').update(String(t)).digest('hex');
+function cleanAnamnese(obj) {
+  const an = {};
+  if (obj && typeof obj === 'object' && !Array.isArray(obj)) for (const [k, v] of Object.entries(obj).slice(0, 60)) if (/^[a-z_]{1,30}$/.test(k)) an[k] = Array.isArray(v) ? v.slice(0, 30).map((x) => String(x).slice(0, 60)) : typeof v === 'boolean' || typeof v === 'number' ? v : String(v ?? '').slice(0, 2000);
+  return an;
+}
 const clientKey = (phone) => digits(phone).slice(-11);
 const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
 function matchesQuery(row, term) {
@@ -468,6 +489,12 @@ function buildClients() {
     if (pk.status === 'ativo') c.packagesActive++;
     c.paidTotal += paidPk.get(pk.id) || 0;
     if ((pk.status === 'ativo' || pk.status === 'concluido') && pk.price != null) c.toReceive += Math.max(0, pk.price - (paidPk.get(pk.id) || 0));
+  }
+  // Contatos importados que ainda não têm atendimento aparecem como clientes "só cadastro"
+  for (const ct of db.prepare(`SELECT * FROM contacts`).all()) {
+    if (map.has(ct.key)) continue;
+    const c = get(ct);
+    c.contactOnly = true;
   }
   for (const n of db.prepare(`SELECT key, anamnese FROM client_notes WHERE anamnese IS NOT NULL`).all()) {
     const c = map.get(n.key);
@@ -1025,13 +1052,79 @@ async function handle(req, res) {
     const em = p.match(/^\/api\/admin\/expenses\/(\d+)$/);
     if (em && m === 'DELETE') { db.prepare(`DELETE FROM expenses WHERE id = ?`).run(Number(em[1])); return send(res, 200, { ok: true }); }
 
+    // Link de anamnese para a cliente preencher sem login: token aleatório, guardado só o hash, 7 dias, uso único
+    const flm = p.match(/^\/api\/admin\/clients\/(\d+)\/form-link$/);
+    if (flm && m === 'POST') {
+      const key = flm[1];
+      const client = buildClients().find((c) => c.key === key);
+      if (!client) return send(res, 404, { error: 'Cliente não encontrada.' });
+      const token = crypto.randomBytes(24).toString('base64url');
+      const now = new Date(), expires = new Date(now.getTime() + FORM_DAYS * 86400000).toISOString();
+      db.prepare(`DELETE FROM form_links WHERE key = ? AND used_at IS NULL`).run(key);
+      db.prepare(`DELETE FROM form_links WHERE expires_at < ?`).run(now.toISOString());
+      db.prepare(`INSERT INTO form_links (token_hash, key, created_at, expires_at) VALUES (?,?,?,?)`).run(hashToken(token), key, now.toISOString(), expires);
+      return send(res, 201, { token, expiresAt: expires });
+    }
+    const fm = p.match(/^\/api\/admin\/forms\/([A-Za-z0-9_-]{20,64})$/);
+    if (fm) {
+      const link = db.prepare(`SELECT * FROM form_links WHERE token_hash = ?`).get(hashToken(fm[1]));
+      if (!link || link.expires_at < new Date().toISOString()) return send(res, 404, { error: 'Esse link expirou. Peça um novo para a Gabriela.' });
+      if (link.used_at) return send(res, 410, { error: 'Essa ficha já foi enviada. Obrigada!' });
+      const client = buildClients().find((c) => c.key === link.key);
+      if (!client) return send(res, 404, { error: 'Esse link expirou. Peça um novo para a Gabriela.' });
+      // Só o primeiro nome: nada da ficha atual sai pelo link
+      if (m === 'GET') return send(res, 200, { firstName: firstName(client.name), expiresAt: link.expires_at, profissional: cfg('nome') });
+      if (m === 'POST') {
+        const b = await readJson(req);
+        const novo = cleanAnamnese(b.anamnese);
+        for (const k of ['pressao', 'conduta', 'observacoes']) delete novo[k]; // campos da avaliação dela
+        if (!Object.keys(novo).length) return send(res, 422, { error: 'Preencha pelo menos um campo.' });
+        const now = new Date().toISOString();
+        db.exec('BEGIN IMMEDIATE');
+        try {
+          const old = db.prepare(`SELECT anamnese FROM client_notes WHERE key = ?`).get(link.key);
+          let atual = {}; try { atual = old?.anamnese ? JSON.parse(old.anamnese) : {}; } catch {}
+          for (const [k, v] of Object.entries(novo)) if (!(v === '' || v === null || (Array.isArray(v) && !v.length))) atual[k] = v;
+          atual.atualizado_em = now; atual.preenchida_pela_cliente_em = now;
+          db.prepare(`INSERT INTO client_notes (key, notes, anamnese, updated_at) VALUES (?,'',?,?) ON CONFLICT(key) DO UPDATE SET anamnese = excluded.anamnese, updated_at = excluded.updated_at`).run(link.key, JSON.stringify(atual), now);
+          db.prepare(`UPDATE form_links SET used_at = ? WHERE token_hash = ?`).run(now, link.token_hash);
+          db.exec('COMMIT');
+        } catch (e) { db.exec('ROLLBACK'); throw e; }
+        return send(res, 200, { ok: true });
+      }
+    }
+
+    // Importar contatos (vCard da agenda do celular): cadastra quem ainda não é cliente, pulando telefone repetido
+    if (p === '/api/admin/clients/import' && m === 'POST') {
+      const b = await readJson(req);
+      const list = Array.isArray(b.contacts) ? b.contacts.slice(0, 100) : [];
+      if (!list.length) return send(res, 422, { error: 'Nenhum contato para importar.' });
+      const known = new Set(buildClients().map((c) => c.key));
+      const now = new Date().toISOString();
+      let added = 0, skipped = 0, invalid = 0;
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        for (const x of list) {
+          const name = clean(x?.name, 80), phone = clean(x?.phone, 30), address = clean(x?.address, 200);
+          if (name.length < 2 || digits(phone).length < 10) { invalid++; continue; }
+          const key = clientKey(phone);
+          if (known.has(key)) { skipped++; continue; }
+          db.prepare(`INSERT INTO contacts (key, name, phone, address, created_at) VALUES (?,?,?,?,?)`).run(key, name, phone, address, now);
+          known.add(key); added++;
+        }
+        db.exec('COMMIT');
+      } catch (e) { db.exec('ROLLBACK'); throw e; }
+      return send(res, 200, { added, skipped, invalid });
+    }
+
     // Editar a cliente: muda nome, telefone e endereço em todos os atendimentos e pacotes dela
     const cpm = p.match(/^\/api\/admin\/clients\/(\d+)$/);
     if (cpm && m === 'PATCH') {
       const b = await readJson(req);
       const key = cpm[1];
       const rows = q.list.all().filter((r) => clientKey(r.phone) === key), pk = q.packages.all().filter((x) => clientKey(x.phone) === key);
-      if (!rows.length && !pk.length) return send(res, 404, { error: 'Cliente não encontrada.' });
+      const ct = db.prepare(`SELECT * FROM contacts WHERE key = ?`).get(key);
+      if (!rows.length && !pk.length && !ct) return send(res, 404, { error: 'Cliente não encontrada.' });
       const name = b.name !== undefined ? clean(b.name, 80) : null, phone = b.phone !== undefined ? clean(b.phone, 30) : null, address = b.address !== undefined ? clean(b.address, 200) : null;
       if (name !== null && name.length < 2) return send(res, 422, { error: 'Escreva o nome.' });
       if (phone !== null && phone.replace(/\D/g, '').length < 10) return send(res, 422, { error: 'Informe um telefone com DDD.' });
@@ -1041,13 +1134,13 @@ async function handle(req, res) {
         for (const r of rows) db.prepare(`UPDATE bookings SET name = ?, phone = ?, address = ?, updated_at = ? WHERE id = ?`).run(name ?? r.name, phone ?? r.phone, address ?? r.address, now, r.id);
         for (const x of pk) db.prepare(`UPDATE packages SET name = ?, phone = ?, address = ?, updated_at = ? WHERE id = ?`).run(name ?? x.name, phone ?? x.phone, address ?? x.address, now, x.id);
         if (phone && clientKey(phone) !== key) db.prepare(`UPDATE OR REPLACE client_notes SET key = ? WHERE key = ?`).run(clientKey(phone), key);
+        if (ct) db.prepare(`UPDATE OR REPLACE contacts SET key = ?, name = ?, phone = ?, address = ? WHERE key = ?`).run(phone ? clientKey(phone) : key, name ?? ct.name, phone ?? ct.phone, address ?? ct.address, key);
         if (name !== null || phone !== null) {
           for (const r of rows) db.prepare(`UPDATE payments SET client_key = ?, name = ? WHERE booking_id = ?`).run(clientKey(phone ?? r.phone), name ?? r.name, r.id);
           for (const x of pk) db.prepare(`UPDATE payments SET client_key = ?, name = ? WHERE package_id = ?`).run(clientKey(phone ?? x.phone), name ?? x.name, x.id);
         }
         if (b.anamnese !== undefined) {
-          const an = {};
-          if (b.anamnese && typeof b.anamnese === 'object') for (const [k, v] of Object.entries(b.anamnese).slice(0, 60)) if (/^[a-z_]{1,30}$/.test(k)) an[k] = Array.isArray(v) ? v.slice(0, 30).map((x) => String(x).slice(0, 60)) : typeof v === 'boolean' || typeof v === 'number' ? v : String(v ?? '').slice(0, 2000);
+          const an = cleanAnamnese(b.anamnese);
           an.atualizado_em = now;
           db.prepare(`INSERT INTO client_notes (key, notes, anamnese, updated_at) VALUES (?,'',?,?) ON CONFLICT(key) DO UPDATE SET anamnese = excluded.anamnese, updated_at = excluded.updated_at`).run(phone ? clientKey(phone) : key, JSON.stringify(an), now);
         }
@@ -1065,6 +1158,7 @@ async function handle(req, res) {
         for (const id of ids) { db.prepare(`DELETE FROM payments WHERE booking_id = ?`).run(id); db.prepare(`DELETE FROM bookings WHERE id = ?`).run(id); }
         for (const id of pk) { db.prepare(`DELETE FROM payments WHERE package_id = ?`).run(id); db.prepare(`DELETE FROM packages WHERE id = ?`).run(id); }
         db.prepare(`DELETE FROM client_notes WHERE key = ?`).run(key);
+        db.prepare(`DELETE FROM contacts WHERE key = ?`).run(key);
         db.exec('COMMIT');
       } catch (e) { db.exec('ROLLBACK'); throw e; }
       return send(res, 200, { ok: true, bookings: ids.length, packages: pk.length });
@@ -1145,10 +1239,18 @@ async function handle(req, res) {
       if (pay && pkg) return send(res, 422, { error: 'Registre o pagamento pelo pacote.' });
       if (pay && sessions === 1 && slots.length > 1) return send(res, 422, { error: 'Registre o pagamento em cada atendimento.' });
       if (pay && price != null && pay.amount > price + 0.005) return send(res, 422, { error: 'O valor recebido passa do valor combinado.' });
+      // Histórico: com "done", as sessões com horário já passado entram como feitas (consomem o pacote) e não disputam horário
+      const nl = nowLocal(), agora = `${fmtDay(nl)}T${pad(nl.getUTCHours())}:${pad(nl.getUTCMinutes())}`;
+      const feita = (x) => Boolean(b.done) && x < agora;
+      if (pay && b.payment.day !== undefined && b.payment.day !== '') {
+        pay.day = clean(b.payment.day, 10);
+        if (!DAY_RE.test(pay.day) || pay.day > fmtDay(nl)) return send(res, 422, { error: 'Data do pagamento inválida.' });
+      }
       db.exec('BEGIN IMMEDIATE');
       try {
         const extra = [];
         for (const x of slots) {
+          if (feita(x)) continue;
           const c = conflictFor(x, durOf(data.service), [], extra);
           if (c && (c.exact || !b.force)) { db.exec('ROLLBACK'); return send(res, 409, { error: conflictMsg(c), conflito: { ...c, novo: x }, forcar: !c.exact }); }
           extra.push({ slot: x, service: data.service, name: data.name });
@@ -1172,13 +1274,14 @@ async function handle(req, res) {
         for (const x of slots) {
           const r = q.insert.run(now, data.name, data.phone, data.service, x, data.address, forWhom, notes, packageId);
           const id = Number(r.lastInsertRowid); ids.push(id);
-          db.prepare(`UPDATE bookings SET status = 'confirmado', updated_at = ? WHERE id = ?`).run(now, id);
+          db.prepare(`UPDATE bookings SET status = ?, updated_at = ? WHERE id = ?`).run(feita(x) ? 'concluido' : 'confirmado', now, id);
           if (!packageId && price != null) db.prepare(`UPDATE bookings SET price = ? WHERE id = ?`).run(price, id);
         }
         if (pay) {
-          qp.insert.run(now, fmtDay(nowLocal()), pay.amount, pay.method, packageId ? null : ids[0], packageId, clientKey(data.phone), data.name, '');
+          qp.insert.run(now, pay.day || fmtDay(nowLocal()), pay.amount, pay.method, packageId ? null : ids[0], packageId, clientKey(data.phone), data.name, '');
           if (packageId) syncPaid(packageId);
         }
+        if (packageId) syncPackage(packageId, now);
         db.exec('COMMIT');
         return send(res, 201, { ok: true, packageId, bookings: withPackageInfo(ids.map((id) => q.get.get(id))), package: packageId ? packageSummary(q.getPackage.get(packageId)) : null });
       } catch (e) { db.exec('ROLLBACK'); throw e; }
